@@ -96,3 +96,17 @@ vim.api.nvim_create_user_command("VimwaveAnnotateClear", function()
 end, {
   desc = "Clear all vimwave RTL inline extmark annotations",
 })
+
+vim.api.nvim_create_user_command("VimwavePicker", function()
+  require("vimwave").open_picker({ mode = "tree" })
+end, {
+  desc = "Open the hierarchical Scope Tree signal picker",
+})
+
+vim.api.nvim_create_user_command("VimwaveSearch", function(opts)
+  local q = (opts.args and opts.args ~= "") and opts.args or nil
+  require("vimwave").search_signals(q)
+end, {
+  nargs = "?",
+  desc = "Open daemon-side fuzzy signal search picker",
+})

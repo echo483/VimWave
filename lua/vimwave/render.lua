@@ -245,7 +245,7 @@ function M.draw(buf, view)
   table.insert(highlights, { 0, 0, #hdr1, "VimwaveHeader" })
 
   -- Header line 2: keymap bar
-  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge W/B:rise e/E:fall m:mark c:clk r:radix a/d:sig gd:rtl s:ext R:reload q:quit"
+  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge m:mark c:clk r:radix a:tree /:find d:del gd:rtl s:ext R:reload q:quit"
   table.insert(lines, hdr2)
   table.insert(highlights, { 1, 0, #hdr2, "Comment" })
 

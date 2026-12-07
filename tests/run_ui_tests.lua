@@ -77,7 +77,8 @@ end
 -- ============================================================================
 -- 1. edge_cases.vcd: UTF-8, column alignment, Real box, glitch, wide128, 4-state
 -- ============================================================================
-vimwave.setup({ label_width = 20, val_width = 14 })
+-- Sections 1-7 use sync rendering for immediate line assertions; Section 8 exercises async_render = true.
+vimwave.setup({ label_width = 20, val_width = 14, async_render = false })
 check(ui.open(root .. "/fixtures/edge_cases/edge_cases.vcd"), "open edge_cases.vcd")
 
 local lines = get_lines()
@@ -272,6 +273,7 @@ check(ui.get_session() ~= nil and ui.get_session().by_name["dut.data"] ~= nil,
 vimwave.setup({
   label_width = 20,
   val_width = 14,
+  async_render = false,
   rtl = {
     live_extmarks = true,
     debounce_ms = 0, -- immediate mode for deterministic extmark assertions
@@ -487,6 +489,7 @@ check(m_u1[2] and m_u1[2].text:find("cnt=0xAA", 1, true) ~= nil,
 vimwave.setup({
   label_width = 20,
   val_width = 14,
+  async_render = false,
   rtl = {
     live_extmarks = true,
     debounce_ms = 25,
@@ -527,6 +530,149 @@ local _, sv_closed = get_rtl_extmarks(sv_buf)
 check(cnt_closed == 0 and sv_closed == 0,
   string.format(":VimwaveClose must leave 0 stale extmarks (cnt=%d, sv=%d)", cnt_closed, sv_closed))
 
+-- ============================================================================
+-- 8. M2b: Async pipelined render_gen, Lazy Large-Hierarchy Mode, Scope Tree &
+--    Daemon Fuzzy Signal Picker, and Lazy-Mode RTL Linking + Reload
+-- ============================================================================
+local picker = require("vimwave.picker")
+
+-- 8a. Async non-blocking refresh + monotonic render_gen stale-reply discarding
+vimwave.setup({
+  label_width = 20,
+  val_width = 14,
+  async_render = true,
+  eager_hierarchy_limit = 500, -- force lazy mode on >500-signal chips
+  default_watched_count = 4,
+  rtl = { live_extmarks = true, debounce_ms = 0 },
+})
+check(ui.open(root .. "/fixtures/uart_tx/uart_tx.fst"), "async open uart_tx.fst")
+check(ui.flush(2000), "initial async render must complete")
+local s_async = ui.get_session()
+s_async.stale_renders_dropped = 0
+for _ = 1, 12 do
+  ui.step(1)
+end
+check(ui.flush(2000), "pipelined async burst must flush cleanly")
+check(s_async.completed_gen == s_async.render_gen, "completed_gen must match final render_gen")
+check(s_async.stale_renders_dropped >= 1,
+  "rapid async burst must discard stale intermediate replies (dropped=" .. tostring(s_async.stale_renders_dropped) .. ")")
+local async_hdr = get_lines()[1]
+check(async_hdr:find("T=" .. tostring(s_async.cursor_t), 1, true) ~= nil,
+  "final async header must match exact final cursor_t: " .. async_hdr)
+
+-- 8b. Synthesize a 3,000-signal (3 clusters x 10 lanes x 100 nets) VCD > eager_hierarchy_limit (500)
+local big_vcd = vim.fn.tempname() .. "_soc3k.vcd"
+local big_sv = vim.fn.tempname() .. "_lane05.sv"
+do
+  local parts = { "$timescale 1ns $end", "$scope module soc $end" }
+  local code_num = 0
+  local function mk_id()
+    local n = code_num
+    code_num = code_num + 1
+    local chars = {}
+    while true do
+      table.insert(chars, string.char(33 + (n % 94)))
+      n = math.floor(n / 94)
+      if n == 0 then break end
+      n = n - 1
+    end
+    return table.concat(chars)
+  end
+  local p_id_l05 = nil
+  for c = 0, 2 do
+    table.insert(parts, "$scope module cluster_" .. c .. " $end")
+    for l = 0, 9 do
+      table.insert(parts, string.format("$scope module lane_%02d $end", l))
+      local pid = mk_id()
+      if c == 1 and l == 5 then p_id_l05 = pid end
+      table.insert(parts, "$var wire 64 " .. pid .. " price [63:0] $end")
+      table.insert(parts, "$var wire 32 " .. mk_id() .. " qty [31:0] $end")
+      table.insert(parts, "$var wire 1 " .. mk_id() .. " valid $end")
+      for k = 0, 96 do
+        table.insert(parts, string.format("$var wire 8 %s net_%02d [7:0] $end", mk_id(), k))
+      end
+      table.insert(parts, "$upscope $end")
+    end
+    table.insert(parts, "$upscope $end")
+  end
+  table.insert(parts, "$upscope $end")
+  table.insert(parts, "$enddefinitions $end")
+  table.insert(parts, "#0")
+  table.insert(parts, "b00000000 " .. p_id_l05)
+  table.insert(parts, "#10")
+  table.insert(parts, "b00101010 " .. p_id_l05)
+  write_file(big_vcd, table.concat(parts, "\n"))
+end
+write_file(big_sv, table.concat({
+  "module lane_05 (",
+  "    input logic [63:0] price,",
+  "    input logic [31:0] qty,",
+  "    input logic        valid",
+  ");",
+  "endmodule",
+}, "\n"))
+
+vim.api.nvim_set_current_win(sv_win)
+vim.cmd("edit " .. vim.fn.fnameescape(big_sv))
+local big_sv_buf = vim.api.nvim_get_current_buf()
+
+check(ui.open(big_vcd), "lazy-open 3,000-signal SoC VCD")
+check(ui.flush(2000), "lazy-open initial async render must finish")
+local s_big = ui.get_session()
+check(s_big.meta.num_signals == 3000, "3,000 signals reported in meta")
+check(s_big.hierarchy_loaded == false, "hierarchy_loaded must be false when num_signals > eager_hierarchy_limit")
+local loaded_in_lua = #vim.tbl_keys(s_big.by_id)
+check(loaded_in_lua < 400,
+  "lazy mode must NOT pull all 3,000 signals into Lua by_id (got " .. loaded_in_lua .. ")")
+
+-- 8c. Scope Tree Picker + Daemon Fuzzy Search Picker
+check(picker.open({ mode = "tree" }), "open Scope Tree picker on 3,000-signal chip")
+local pst = picker.get_state()
+check(pst ~= nil and #pst.rows >= 4, "auto-expanded soc container must show cluster_0..2 children")
+check(pst.rows[1].kind == "scope" and pst.rows[1].scope == "soc", "row 1 must be pure container scope `soc`")
+-- Expand cluster_1 (row 3 -> line 5)
+vim.api.nvim_win_set_cursor(pst.win, { 5, 0 })
+check(picker.expand_or_select(), "expand soc.cluster_1")
+check(pst.expanded["soc.cluster_1"] == true, "soc.cluster_1 must be expanded")
+
+-- Run fuzzy search directly inside picker (`cluster_2 lane_07 price` -> exact 1/1 match)
+local hits = picker.run_search("cluster_2 lane_07 price", { sync = true })
+check(hits ~= nil and #hits == 1 and hits[1].signal.full_name == "soc.cluster_2.lane_07.price",
+  "daemon fuzzy search must pinpoint soc.cluster_2.lane_07.price")
+vim.api.nvim_win_set_cursor(pst.win, { 3, 0 })
+check(picker.toggle_watch_current(), "Space toggle-watch must add signal without closing picker")
+check(picker.get_state() ~= nil, "Space toggle-watch must keep picker open")
+ui.flush(2000)
+local watched_l07 = false
+for _, wid in ipairs(s_big.watched) do
+  if s_big.by_id[wid] and s_big.by_id[wid].full_name == "soc.cluster_2.lane_07.price" then
+    watched_l07 = true
+  end
+end
+check(watched_l07, "soc.cluster_2.lane_07.price must now be in session.watched")
+picker.close()
+
+-- 8d. Lazy-Mode RTL linking + Lazy-Mode Reload preserving watched signals & radices
+vim.b[big_sv_buf].vimwave_scope = "soc.cluster_1.lane_05"
+ui.goto_time(10)
+ui.flush(2000)
+rtl.flush(2000)
+local big_marks = get_rtl_extmarks(big_sv_buf)
+check(big_marks[2] and big_marks[2].text:find("price=0x000000000000002A", 1, true) ~= nil,
+  "lazy-mode RTL extmark on lane_05 must show full 64-bit price=0x000000000000002A at T=10: " .. tostring(big_marks[2] and big_marks[2].text))
+
+check(ui.set_format("soc.cluster_2.lane_07.price", "udec"), "set udec format in lazy mode")
+ui.flush(2000)
+check(ui.reload(), "lazy-mode ui.reload() must succeed without pulling 3,000 signals")
+ui.flush(2000)
+local s_reloaded = ui.get_session()
+check(s_reloaded.hierarchy_loaded == false, "reloaded 3,000-signal chip must stay lazy")
+local reloaded_id = s_reloaded.by_name["soc.cluster_2.lane_07.price"] and s_reloaded.by_name["soc.cluster_2.lane_07.price"].id
+check(reloaded_id ~= nil and s_reloaded.formats[reloaded_id] == "udec",
+  "lazy reload must preserve watched signal and udec format by full_name")
+
+os.remove(big_vcd)
+os.remove(big_sv)
 os.remove(multi_vcd)
 os.remove(multi_sv)
 os.remove(tmp_vcd)

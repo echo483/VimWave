@@ -2,6 +2,7 @@ local config = require("vimwave.config")
 local rpc = require("vimwave.rpc")
 local render = require("vimwave.render")
 local rtl = require("vimwave.rtl")
+local picker = require("vimwave.picker")
 
 local M = {}
 
@@ -22,11 +23,22 @@ end
 local function build_name_maps(signals)
   local by_id = {}
   local by_name = {}
-  for _, s in ipairs(signals) do
+  for _, s in ipairs(signals or {}) do
     by_id[s.id] = s
     by_name[s.full_name] = s
   end
   return by_id, by_name
+end
+
+--- Merges lazily fetched `SignalInfo` rows into the active session's lookup tables.
+function M.register_signals(signals)
+  if not session or not signals then
+    return
+  end
+  for _, s in ipairs(signals) do
+    session.by_id[s.id] = s
+    session.by_name[s.full_name] = s
+  end
 end
 
 local function matches_clock_name(name)
@@ -40,97 +52,200 @@ local function matches_clock_name(name)
   return false
 end
 
-local function resolve_signal_id(sig_id_or_name)
+local function parent_scope_of(full_name)
+  local dot = full_name:match("^.*()%.")
+  if not dot then
+    return ""
+  end
+  return full_name:sub(1, dot - 1)
+end
+
+local function resolve_signal_id(sig_or_name)
   if not session then
     return nil
   end
-  if type(sig_id_or_name) == "number" then
-    return session.by_id[sig_id_or_name] and sig_id_or_name or nil
+  if type(sig_or_name) == "table" and sig_or_name.id then
+    M.register_signals({ sig_or_name })
+    return sig_or_name.id
   end
-  if type(sig_id_or_name) == "string" then
-    if session.by_name[sig_id_or_name] then
-      return session.by_name[sig_id_or_name].id
+  if type(sig_or_name) == "number" then
+    return session.by_id[sig_or_name] and sig_or_name or nil
+  end
+  if type(sig_or_name) == "string" then
+    if session.by_name[sig_or_name] then
+      return session.by_name[sig_or_name].id
     end
     for _, id in ipairs(session.watched) do
       local info = session.by_id[id]
-      if info and info.name == sig_id_or_name then
+      if info and info.name == sig_or_name then
         return id
       end
     end
     for id, info in pairs(session.by_id) do
-      if info.name == sig_id_or_name then
+      if info.name == sig_or_name then
         return id
+      end
+    end
+    -- Lazy-hierarchy fallback: ask daemon directly without loading 50k signals into Lua.
+    if session.hierarchy_loaded == false then
+      local err, res = rpc.request_sync("wave/search_signals", { query = sig_or_name, limit = 16 })
+      if not err and res and res.signals then
+        M.register_signals(res.signals)
+        for _, sig in ipairs(res.signals) do
+          if sig.full_name == sig_or_name then
+            return sig.id
+          end
+        end
+        for _, sig in ipairs(res.signals) do
+          if sig.name == sig_or_name then
+            return sig.id
+          end
+        end
       end
     end
   end
   return nil
 end
 
-function M.refresh()
+--- Refreshes the waveform buffer using pipelined async RPCs with a monotonic `render_gen`
+--- guard (discards stale replies if a newer keypress superseded this frame).
+--- Pass `{ sync = true }` (or configure `async_render = false`) for synchronous rendering.
+function M.refresh(opts)
   if not session or not vim.api.nvim_buf_is_valid(session.buf) then
     return
   end
+
+  local cur = session
+  cur.render_gen = (cur.render_gen or 0) + 1
+  local gen = cur.render_gen
+
   local label_w = config.options.label_width or 20
   local val_w = config.options.val_width or 14
-  local wave_cols = compute_wave_cols(session.win, label_w, val_w)
-  session.last_wave_cols = wave_cols
+  local wave_cols = compute_wave_cols(cur.win, label_w, val_w)
+  cur.last_wave_cols = wave_cols
 
   local formats = vim.empty_dict()
-  for id, fmt in pairs(session.formats) do
+  for id, fmt in pairs(cur.formats) do
     formats[tostring(id)] = fmt
   end
 
+  local watched = vim.list_extend({}, cur.watched)
+  local t_start, t_end, cursor_t = cur.t_start, cur.t_end, cur.cursor_t
+  local marker_t, clock_id, selected_idx = cur.marker_t, cur.clock_id, cur.selected_idx
+
+  local pending = 0
   local tracks = {}
   local cursor_values = nil
-  if #session.watched > 0 then
-    local err, win_res = rpc.request_sync("wave/query_window", {
-      signal_ids = session.watched,
-      t_start = session.t_start,
-      t_end = session.t_end,
-      width = wave_cols,
-      formats = formats,
-    })
-    if err then
-      vim.notify("[vimwave] " .. err, vim.log.levels.ERROR)
+  local meas = nil
+  local failed_err = nil
+
+  local function commit()
+    if session ~= cur or cur.render_gen ~= gen then
+      cur.stale_renders_dropped = (cur.stale_renders_dropped or 0) + 1
       return
     end
-    tracks = win_res.tracks
+    if failed_err then
+      cur.completed_gen = gen
+      vim.notify("[vimwave] " .. failed_err, vim.log.levels.ERROR)
+      return
+    end
+    if not vim.api.nvim_buf_is_valid(cur.buf) then
+      cur.completed_gen = gen
+      return
+    end
+    render.draw(cur.buf, {
+      meta = cur.meta,
+      t_start = t_start,
+      t_end = t_end,
+      cursor_t = cursor_t,
+      marker_t = marker_t,
+      measure = meas,
+      clock_id = clock_id,
+      selected_idx = selected_idx,
+      tracks = tracks,
+      cursor_values = cursor_values,
+      label_width = label_w,
+      val_width = val_w,
+      wave_cols = wave_cols,
+    })
+    cur.completed_gen = gen
+    rtl.on_session_refresh(cur)
+  end
 
-    local _, val_res = rpc.request_sync("wave/value_at", {
-      signal_ids = session.watched,
-      time = session.cursor_t,
+  local function step_done()
+    pending = pending - 1
+    if pending == 0 then
+      commit()
+    end
+  end
+
+  -- Pipeline all needed RPCs simultaneously (1 RTT instead of 3 sequential blocking calls).
+  if #watched > 0 then
+    pending = pending + 2
+  end
+  if marker_t ~= nil then
+    pending = pending + 1
+  end
+
+  if pending == 0 then
+    commit()
+    return
+  end
+
+  if #watched > 0 then
+    rpc.request("wave/query_window", {
+      signal_ids = watched,
+      t_start = t_start,
+      t_end = t_end,
+      width = wave_cols,
       formats = formats,
-    })
-    cursor_values = val_res and val_res.values or nil
+    }, function(err, res)
+      if err then
+        failed_err = err
+      elseif res then
+        tracks = res.tracks or {}
+      end
+      step_done()
+    end)
+
+    rpc.request("wave/value_at", {
+      signal_ids = watched,
+      time = cursor_t,
+      formats = formats,
+    }, function(_, res)
+      cursor_values = res and res.values or nil
+      step_done()
+    end)
   end
 
-  local meas = nil
-  if session.marker_t ~= nil then
-    local _, mres = rpc.request_sync("wave/measure", {
-      t_a = session.marker_t,
-      t_b = session.cursor_t,
-      clock_id = session.clock_id,
-    })
-    meas = mres
+  if marker_t ~= nil then
+    rpc.request("wave/measure", {
+      t_a = marker_t,
+      t_b = cursor_t,
+      clock_id = clock_id,
+    }, function(_, res)
+      meas = res
+      step_done()
+    end)
   end
 
-  render.draw(session.buf, {
-    meta = session.meta,
-    t_start = session.t_start,
-    t_end = session.t_end,
-    cursor_t = session.cursor_t,
-    marker_t = session.marker_t,
-    measure = meas,
-    clock_id = session.clock_id,
-    selected_idx = session.selected_idx,
-    tracks = tracks,
-    cursor_values = cursor_values,
-    label_width = label_w,
-    val_width = val_w,
-    wave_cols = wave_cols,
-  })
+  local use_sync = (opts and opts.sync) or (config.options.async_render == false)
+  if use_sync then
+    M.flush()
+  end
+end
 
-  rtl.on_session_refresh(session)
+--- Waits cleanly for any in-flight async waveform render (and optional RTL annotations) to settle.
+function M.flush(timeout_ms)
+  if not session then
+    return true
+  end
+  local cur = session
+  local target = cur.render_gen or 0
+  local ok = vim.wait(timeout_ms or config.options.rpc_timeout_ms or 5000, function()
+    return session ~= cur or (cur.completed_gen or 0) >= target
+  end, 2)
+  return ok
 end
 
 function M.goto_time(t)
@@ -148,11 +263,11 @@ function M.goto_time(t)
   M.refresh()
 end
 
-function M.watch_signal(sig_id_or_name)
+function M.watch_signal(sig_or_name)
   if not session then
     return false
   end
-  local id = resolve_signal_id(sig_id_or_name)
+  local id = resolve_signal_id(sig_or_name)
   if not id then
     return false
   end
@@ -363,24 +478,14 @@ function M.add_signal()
   if not session then
     return
   end
-  local err, hier = rpc.request_sync("wave/hierarchy", {})
-  if err or not hier then
-    vim.notify("[vimwave] " .. (err or "failed to fetch hierarchy"), vim.log.levels.ERROR)
+  picker.open({ mode = "tree" })
+end
+
+function M.search_signal(query)
+  if not session then
     return
   end
-  session.by_id, session.by_name = build_name_maps(hier.signals)
-  vim.ui.select(hier.signals, {
-    prompt = "vimwave: add signal",
-    format_item = function(item)
-      return string.format("%s [%db] (%s)", item.full_name, item.width, item.var_type)
-    end,
-  }, function(choice)
-    if choice then
-      table.insert(session.watched, choice.id)
-      session.selected_idx = #session.watched
-      M.refresh()
-    end
-  end)
+  picker.open({ mode = "search", query = query })
 end
 
 function M.remove_signal()
@@ -396,7 +501,7 @@ function M.remove_signal()
 end
 
 --- Reloads waveform from disk while remapping watched signals, radices, and pinned clock
---- by stable `full_name` (survives adding/removing wires in RTL).
+--- by stable `full_name` (survives adding/removing wires in RTL, even in lazy mode).
 function M.reload()
   if not session then
     return false
@@ -419,13 +524,38 @@ function M.reload()
     vim.notify("[vimwave] reload failed: " .. err, vim.log.levels.ERROR)
     return false
   end
-  local herr, hier = rpc.request_sync("wave/hierarchy", {})
-  if herr or not hier then
-    vim.notify("[vimwave] reload hierarchy failed: " .. (herr or "unknown"), vim.log.levels.ERROR)
-    return false
+
+  local eager_limit = config.options.eager_hierarchy_limit or 2000
+  local hierarchy_loaded = (meta.num_signals or 0) <= eager_limit
+  local by_id, by_name = {}, {}
+
+  if hierarchy_loaded then
+    local herr, hier = rpc.request_sync("wave/hierarchy", {})
+    if herr or not hier then
+      vim.notify("[vimwave] reload hierarchy failed: " .. (herr or "unknown"), vim.log.levels.ERROR)
+      return false
+    end
+    by_id, by_name = build_name_maps(hier.signals)
+  else
+    -- Lazy reload: only re-fetch scopes containing previously watched signals or pinned clock.
+    local scopes_needed = {}
+    for _, full_name in ipairs(old_watched_names) do
+      scopes_needed[parent_scope_of(full_name)] = true
+    end
+    if old_clock_name then
+      scopes_needed[parent_scope_of(old_clock_name)] = true
+    end
+    for sc in pairs(scopes_needed) do
+      local herr, hier = rpc.request_sync("wave/hierarchy", { scope = sc })
+      if not herr and hier and hier.signals then
+        for _, sig in ipairs(hier.signals) do
+          by_id[sig.id] = sig
+          by_name[sig.full_name] = sig
+        end
+      end
+    end
   end
 
-  local by_id, by_name = build_name_maps(hier.signals)
   local new_watched = {}
   local new_formats = {}
   for _, full_name in ipairs(old_watched_names) do
@@ -440,6 +570,9 @@ function M.reload()
   local new_clock_id = old_clock_name and by_name[old_clock_name] and by_name[old_clock_name].id or nil
 
   session.meta = meta
+  session.hierarchy_loaded = hierarchy_loaded
+  session.tree_children = nil
+  session.tree_signals = nil
   session.by_id = by_id
   session.by_name = by_name
   session.watched = new_watched
@@ -523,7 +656,8 @@ local function set_keymaps(buf)
   map("toggle_marker", M.toggle_marker, "Toggle measurement marker")
   map("toggle_clock", M.toggle_clock, "Pin/unpin reference clock")
   map("cycle_radix", M.cycle_radix, "Cycle signal radix/translator")
-  map("add_signal", M.add_signal, "Add signal")
+  map("add_signal", M.add_signal, "Open Scope Tree signal picker")
+  map("search_signal", function() M.search_signal() end, "Fuzzy search signals")
   map("remove_signal", M.remove_signal, "Remove signal")
   map("goto_definition", function() rtl.goto_definition() end, "Jump to RTL signal declaration")
   map("toggle_rtl", function() rtl.toggle_annotations() end, "Toggle live RTL annotations")
@@ -539,20 +673,33 @@ function M.open(path)
     return false
   end
 
-  local herr, hier = rpc.request_sync("wave/hierarchy", {})
-  if herr or not hier then
-    vim.notify("[vimwave] " .. (herr or "failed to read hierarchy"), vim.log.levels.ERROR)
-    return false
-  end
-
-  local by_id, by_name = build_name_maps(hier.signals)
   local max_watch = config.options.default_watched_count
   if max_watch == nil then
     max_watch = 12
   end
+  local eager_limit = config.options.eager_hierarchy_limit or 2000
+  local hierarchy_loaded = (meta.num_signals or 0) <= eager_limit
+
+  local initial_signals = {}
+  if hierarchy_loaded then
+    local herr, hier = rpc.request_sync("wave/hierarchy", {})
+    if herr or not hier then
+      vim.notify("[vimwave] " .. (herr or "failed to read hierarchy"), vim.log.levels.ERROR)
+      return false
+    end
+    initial_signals = hier.signals or {}
+  elseif max_watch > 0 then
+    -- Lazy open (> eager_hierarchy_limit): fetch only the first `max_watch` signals (~1 KB).
+    local serr, sres = rpc.request_sync("wave/search_signals", { query = "", limit = max_watch })
+    if not serr and sres and sres.signals then
+      initial_signals = sres.signals
+    end
+  end
+
+  local by_id, by_name = build_name_maps(initial_signals)
   local watched = {}
   local clock_id = nil
-  for i, sig in ipairs(hier.signals) do
+  for i, sig in ipairs(initial_signals) do
     if i <= max_watch then
       table.insert(watched, sig.id)
       if not clock_id and matches_clock_name(sig.name) then
@@ -606,6 +753,7 @@ function M.open(path)
     buf = buf,
     win = win,
     meta = meta,
+    hierarchy_loaded = hierarchy_loaded,
     by_id = by_id,
     by_name = by_name,
     watched = watched,
@@ -617,6 +765,9 @@ function M.open(path)
     marker_t = nil,
     clock_id = clock_id,
     last_wave_cols = nil,
+    render_gen = 0,
+    completed_gen = 0,
+    stale_renders_dropped = 0,
   }
 
   rtl.on_session_open(session)
@@ -625,6 +776,7 @@ function M.open(path)
 end
 
 function M.close()
+  picker.close()
   rtl.on_session_close()
   if session and vim.api.nvim_win_is_valid(session.win) then
     vim.api.nvim_win_close(session.win, true)

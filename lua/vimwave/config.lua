@@ -5,6 +5,10 @@ M.defaults = {
   daemon_bin = nil,
   -- RPC synchronous call timeout in milliseconds.
   rpc_timeout_ms = 5000,
+  -- Non-blocking pipelined async waveform & RTL rendering (discards stale replies via monotonic gen).
+  async_render = true,
+  -- Above this signal count, open() stays lazy (never pulls full flat hierarchy into Lua).
+  eager_hierarchy_limit = 2000,
   -- Window command used to open the waveform view (e.g. "botright 16split", "tabnew", "vsplit").
   split_cmd = "botright 16split",
   -- Column widths for signal name and current-value readout.
@@ -50,6 +54,7 @@ M.defaults = {
     toggle_clock = "c",
     cycle_radix = "r",
     add_signal = "a",
+    search_signal = "/",
     remove_signal = "d",
     goto_definition = "gd",
     toggle_rtl = "s",
@@ -82,6 +87,12 @@ M.defaults = {
       inspect = "<leader>wi",
       scope = "<leader>ws",
     },
+  },
+  -- Floating Scope Tree & Daemon-Side Fuzzy Signal Picker options.
+  picker = {
+    limit = 100,
+    width_ratio = 0.72,
+    height_ratio = 0.65,
   },
 }
 

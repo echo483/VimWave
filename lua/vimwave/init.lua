@@ -2,6 +2,7 @@ local config = require("vimwave.config")
 local rpc = require("vimwave.rpc")
 local ui = require("vimwave.ui")
 local rtl = require("vimwave.rtl")
+local picker = require("vimwave.picker")
 
 local M = {}
 
@@ -15,6 +16,7 @@ end
 M.open = ui.open
 M.close = ui.close
 M.reload = ui.reload
+M.flush = ui.flush
 M.goto_time = ui.goto_time
 M.load_mappings = ui.load_mappings
 M.watch_signal = ui.watch_signal
@@ -32,5 +34,13 @@ M.toggle_annotations = rtl.toggle_annotations
 M.clear_annotations = rtl.clear
 M.goto_definition = rtl.goto_definition
 M.get_rtl_stats = rtl.get_stats
+
+-- M2b: Scalable Scope Tree & Fuzzy Signal Picker API
+M.open_picker = picker.open
+M.close_picker = picker.close
+M.search_signals = function(query, opts)
+  local o = vim.tbl_extend("force", opts or {}, { mode = "search", query = query })
+  return picker.open(o)
+end
 
 return M

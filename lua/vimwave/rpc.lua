@@ -59,11 +59,15 @@ local function dispatch_line(line)
     state.pending[msg.id] = nil
     if cb then
       strip_nil(msg)
-      if msg.error then
-        cb(msg.error.message or "RPC error", nil)
-      else
-        cb(nil, msg.result)
-      end
+      -- Schedule callback delivery outside `on_stdout` so libuv's pipe reader
+      -- always unwinds immediately (prevents nested `vim.wait` / `request_sync` stalls).
+      vim.schedule(function()
+        if msg.error then
+          cb(msg.error.message or "RPC error", nil)
+        else
+          cb(nil, msg.result)
+        end
+      end)
     end
   end
 end
