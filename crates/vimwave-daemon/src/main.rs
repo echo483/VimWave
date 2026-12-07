@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::engine::WaveformEngine;
 use crate::protocol::{
-    EdgeParams, LoadMappingsParams, MeasureParams, OpenParams, QueryWindowParams, RpcRequest,
-    RpcResponse, ValueAtParams,
+    EdgeParams, HierarchyParams, LoadMappingsParams, MeasureParams, OpenParams, QueryWindowParams,
+    RpcRequest, RpcResponse, ValueAtParams,
 };
 
 /// Upper bound on a single NDJSON request line (16 MiB) to guard against OOM on malformed streams.
@@ -144,8 +144,19 @@ fn handle_request(
         "wave/reload" => engine
             .reload()
             .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
-        "wave/hierarchy" => engine
-            .hierarchy()
+        "wave/hierarchy" => {
+            let parsed = if params.is_null() {
+                Ok(HierarchyParams::default())
+            } else {
+                serde_json::from_value::<HierarchyParams>(params)
+                    .map_err(|e| format!("invalid params: {e}"))
+            };
+            parsed
+                .and_then(|p| engine.hierarchy(p.scope.as_deref()))
+                .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+        }
+        "wave/scopes" => engine
+            .scopes()
             .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
         "wave/query_window" => serde_json::from_value::<QueryWindowParams>(params)
             .map_err(|e| format!("invalid params: {e}"))

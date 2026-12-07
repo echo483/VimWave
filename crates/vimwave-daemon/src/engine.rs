@@ -9,8 +9,8 @@ use wellen::{
 
 use crate::protocol::{
     EdgeParams, EdgeResult, HierarchyResult, LoadMappingsResult, MeasureParams, MeasureResult,
-    OpenResult, QueryWindowParams, QueryWindowResult, SignalInfo, SignalSample, TrackWindow,
-    ValueAtParams, ValueAtResult, WindowCell,
+    OpenResult, QueryWindowParams, QueryWindowResult, ScopeInfo, ScopesResult, SignalInfo,
+    SignalSample, TrackWindow, ValueAtParams, ValueAtResult, WindowCell,
 };
 use crate::translator::{MappingTranslator, TranslatorRegistry, format_hex};
 
@@ -23,6 +23,7 @@ pub struct WaveformEngine {
     waveform: Option<Waveform>,
     timescale: Option<Timescale>,
     signals: Vec<SignalInfo>,
+    scopes: Vec<ScopeInfo>,
     id_to_ref: HashMap<u32, SignalRef>,
     id_to_info: HashMap<u32, SignalInfo>,
     loaded: HashSet<SignalRef>,
@@ -39,6 +40,7 @@ impl WaveformEngine {
             waveform: None,
             timescale: None,
             signals: Vec::new(),
+            scopes: Vec::new(),
             id_to_ref: HashMap::new(),
             id_to_info: HashMap::new(),
             loaded: HashSet::new(),
@@ -112,16 +114,24 @@ impl WaveformEngine {
         let num_steps = tt.len();
 
         let mut signals = Vec::new();
+        let mut scopes = Vec::new();
         let mut id_to_ref = HashMap::new();
         let mut id_to_info = HashMap::new();
 
-        collect_hierarchy(wf.hierarchy(), &mut signals, &mut id_to_ref, &mut id_to_info);
+        collect_hierarchy(
+            wf.hierarchy(),
+            &mut signals,
+            &mut scopes,
+            &mut id_to_ref,
+            &mut id_to_info,
+        );
 
         let num_signals = signals.len();
         self.path = Some(PathBuf::from(path));
         self.waveform = Some(wf);
         self.timescale = ts_opt;
         self.signals = signals;
+        self.scopes = scopes;
         self.id_to_ref = id_to_ref;
         self.id_to_info = id_to_info;
         self.loaded.clear();
@@ -147,12 +157,28 @@ impl WaveformEngine {
         self.open(&path)
     }
 
-    pub fn hierarchy(&self) -> Result<HierarchyResult, String> {
+    pub fn hierarchy(&self, scope_filter: Option<&str>) -> Result<HierarchyResult, String> {
         if self.waveform.is_none() {
             return Err("no waveform open".to_string());
         }
-        Ok(HierarchyResult {
-            signals: self.signals.clone(),
+        let signals = match scope_filter {
+            None => self.signals.clone(),
+            Some(scope) => self
+                .signals
+                .iter()
+                .filter(|sig| signal_in_scope(&sig.full_name, &sig.name, scope))
+                .cloned()
+                .collect(),
+        };
+        Ok(HierarchyResult { signals })
+    }
+
+    pub fn scopes(&self) -> Result<ScopesResult, String> {
+        if self.waveform.is_none() {
+            return Err("no waveform open".to_string());
+        }
+        Ok(ScopesResult {
+            scopes: self.scopes.clone(),
         })
     }
 
@@ -323,7 +349,12 @@ impl WaveformEngine {
             let sig = wf
                 .get_signal(sref)
                 .ok_or_else(|| format!("signal id {id} not loaded"))?;
-            let bin = sample_signal(sig, idx);
+            let (bin, changed) = if params.include_changed {
+                let (v, c) = sample_signal_with_changed(sig, tt, idx, params.time);
+                (v, Some(c))
+            } else {
+                (sample_signal(sig, idx), None)
+            };
             let hex = format_hex(&bin);
             let fmt = params
                 .formats
@@ -331,6 +362,14 @@ impl WaveformEngine {
                 .map(String::as_str)
                 .unwrap_or("hex");
             let translated = self.translators.translate(fmt, &bin, info.width);
+            let (udec, sdec) = if params.include_radices {
+                (
+                    Some(self.translators.translate("udec", &bin, info.width).text),
+                    Some(self.translators.translate("sdec", &bin, info.width).text),
+                )
+            } else {
+                (None, None)
+            };
             values.push(SignalSample {
                 id,
                 name: info.name.clone(),
@@ -339,6 +378,9 @@ impl WaveformEngine {
                 hex,
                 display: translated.text,
                 kind: translated.kind,
+                changed,
+                udec,
+                sdec,
             });
         }
 
@@ -595,9 +637,22 @@ fn format_duration_and_freq(delta_t: u64, ts: Option<Timescale>) -> (String, Opt
     (delta_str, freq_str)
 }
 
+fn signal_in_scope(full_name: &str, name: &str, scope: &str) -> bool {
+    if scope.is_empty() {
+        full_name == name
+    } else {
+        full_name
+            .strip_prefix(scope)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .map(|rest| rest == name)
+            .unwrap_or(false)
+    }
+}
+
 fn collect_hierarchy(
     hier: &Hierarchy,
     signals: &mut Vec<SignalInfo>,
+    scopes: &mut Vec<ScopeInfo>,
     id_to_ref: &mut HashMap<u32, SignalRef>,
     id_to_info: &mut HashMap<u32, SignalInfo>,
 ) {
@@ -609,18 +664,21 @@ fn collect_hierarchy(
             "",
             &mut next_id,
             signals,
+            scopes,
             id_to_ref,
             id_to_info,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_scope(
     hier: &Hierarchy,
     scope_ref: ScopeRef,
     prefix: &str,
     next_id: &mut u32,
     signals: &mut Vec<SignalInfo>,
+    scopes: &mut Vec<ScopeInfo>,
     id_to_ref: &mut HashMap<u32, SignalRef>,
     id_to_info: &mut HashMap<u32, SignalInfo>,
 ) {
@@ -634,6 +692,7 @@ fn walk_scope(
         format!("{prefix}.{scope_name}")
     };
 
+    let mut local_count = 0usize;
     for var_ref in scope.vars(hier) {
         let var = &hier[var_ref];
         let base_name = var.name(hier);
@@ -661,6 +720,20 @@ fn walk_scope(
         id_to_ref.insert(id, var.signal_ref());
         id_to_info.insert(id, info.clone());
         signals.push(info);
+        local_count += 1;
+    }
+
+    if local_count > 0 {
+        let leaf = full_prefix
+            .rsplit('.')
+            .next()
+            .unwrap_or(&full_prefix)
+            .to_string();
+        scopes.push(ScopeInfo {
+            scope: full_prefix.clone(),
+            leaf,
+            signal_count: local_count,
+        });
     }
 
     for child in scope.scopes(hier) {
@@ -670,6 +743,7 @@ fn walk_scope(
             &full_prefix,
             next_id,
             signals,
+            scopes,
             id_to_ref,
             id_to_info,
         );
@@ -696,6 +770,40 @@ fn sample_signal(sig: &wellen::Signal, idx: TimeTableIdx) -> String {
         }
         None => "x".to_string(),
     }
+}
+
+/// Returns `(settled_value, changed_at_exact_time)` using a single binary search over `time_indices`.
+fn sample_signal_with_changed(
+    sig: &wellen::Signal,
+    tt: &[u64],
+    idx: TimeTableIdx,
+    time: u64,
+) -> (String, bool) {
+    let indices = sig.time_indices();
+    let hi = indices.partition_point(|&ti| ti <= idx);
+    if hi == 0 {
+        return ("x".to_string(), false);
+    }
+    let data = sig.data();
+    let cur = format_signal_value(&data.get_value_at(hi - 1));
+    let exact_time_match = tt.get(idx as usize).copied() == Some(time);
+    if !exact_time_match || indices[hi - 1] != idx {
+        return (cur, false);
+    }
+    // Walk back across any delta-cycle entries at the exact same timestamp `idx`.
+    let mut lo = hi - 1;
+    while lo > 0 && indices[lo - 1] == idx {
+        lo -= 1;
+    }
+    let changed = if lo > 0 {
+        let prev = format_signal_value(&data.get_value_at(lo - 1));
+        cur != prev
+    } else {
+        // First recorded transition: treat t > tt[0] (transition from implicit 'x') as changed,
+        // while initial t == tt[0] dumpvars initialization is not a cycle-to-cycle change.
+        idx > 0 && cur != "x"
+    };
+    (cur, changed)
 }
 
 fn format_signal_value(val: &SignalValueRef<'_>) -> String {
@@ -733,7 +841,7 @@ mod tests {
         assert!(meta.time_max > 0);
         assert!(meta.num_signals >= 5);
 
-        let hier = engine.hierarchy().expect("hierarchy");
+        let hier = engine.hierarchy(None).expect("hierarchy");
         let tx_out = hier
             .signals
             .iter()
@@ -781,7 +889,7 @@ mod tests {
         let count_tx_edges = |path: &str| -> usize {
             let mut eng = WaveformEngine::new();
             eng.open(path).expect("open");
-            let hier = eng.hierarchy().expect("hier");
+            let hier = eng.hierarchy(None).expect("hier");
             let tx_id = hier
                 .signals
                 .iter()
@@ -836,7 +944,7 @@ mod tests {
         let loaded = engine.load_mappings(map_path).expect("load uart_state.map");
         assert!(loaded.loaded.contains(&"UART_STATE".to_string()));
 
-        let hier = engine.hierarchy().expect("hier");
+        let hier = engine.hierarchy(None).expect("hier");
         let clk_id = hier.signals.iter().find(|s| s.name == "clk").unwrap().id;
         let state_id = hier.signals.iter().find(|s| s.name == "state").unwrap().id;
 
@@ -848,6 +956,8 @@ mod tests {
                 signal_ids: vec![state_id],
                 time: 0,
                 formats,
+                include_changed: false,
+                include_radices: false,
             })
             .expect("value_at");
         assert_eq!(v0.values[0].display, "ST_IDLE");
@@ -877,7 +987,7 @@ mod tests {
         let meta = engine.open(vcd_path).expect("open edge_cases.vcd");
         assert_eq!(meta.time_max, 30);
 
-        let hier = engine.hierarchy().expect("hierarchy");
+        let hier = engine.hierarchy(None).expect("hierarchy");
         let by_name = |n: &str| {
             hier.signals
                 .iter()
@@ -897,6 +1007,8 @@ mod tests {
                 signal_ids: vec![bus8, gl_net, pll_freq],
                 time: 0,
                 formats: HashMap::new(),
+                include_changed: false,
+                include_radices: false,
             })
             .expect("value_at 0");
         assert_eq!(v0.values[0].bin, "xxxxxxxx");
@@ -910,6 +1022,8 @@ mod tests {
                 signal_ids: vec![bus8, wide128, pll_freq],
                 time: 15,
                 formats: HashMap::new(),
+                include_changed: false,
+                include_radices: false,
             })
             .expect("value_at 15");
         assert_eq!(v15.values[0].hex, "0xA5");
@@ -921,6 +1035,8 @@ mod tests {
                 signal_ids: vec![bus8],
                 time: 20,
                 formats: HashMap::new(),
+                include_changed: false,
+                include_radices: false,
             })
             .expect("value_at 20");
         assert_eq!(v20.values[0].bin, "1010zzzz");
@@ -1016,13 +1132,15 @@ mod tests {
                     signal_ids: vec![99_999],
                     time: 0,
                     formats: HashMap::new(),
+                    include_changed: false,
+                    include_radices: false,
                 })
                 .is_err()
         );
 
         // Opening a corrupt/missing file returns Err and preserves previously open waveform
         assert!(engine.open("/nonexistent/corrupt.fst").is_err());
-        let still_ok = engine.hierarchy().expect("previous session preserved");
+        let still_ok = engine.hierarchy(None).expect("previous session preserved");
         assert_eq!(still_ok.signals.len(), 7);
     }
 
@@ -1078,7 +1196,7 @@ mod tests {
         let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(meta.time_max, 200_000);
 
-        let hier = engine.hierarchy().unwrap();
+        let hier = engine.hierarchy(None).unwrap();
         let clk_id = hier.signals.iter().find(|s| s.name == "clk").unwrap().id;
         let all_ids: Vec<u32> = hier.signals.iter().map(|s| s.id).collect();
 
@@ -1171,6 +1289,8 @@ mod tests {
                 signal_ids: vec![1],
                 time: 0,
                 formats: HashMap::new(),
+                include_changed: false,
+                include_radices: false,
             })
             .unwrap();
         assert_eq!(v0.values[0].bin, "0");
@@ -1181,6 +1301,8 @@ mod tests {
                 signal_ids: vec![1],
                 time: 10,
                 formats: HashMap::new(),
+                include_changed: false,
+                include_radices: false,
             })
             .unwrap();
         assert_eq!(v10.values[0].bin, "1");
@@ -1198,6 +1320,97 @@ mod tests {
         assert_eq!(e.time, Some(10));
         assert_eq!(e.value.as_deref(), Some("1"));
 
+        // include_changed respects settled delta cycles and exact timestamps:
+        // t=0 is initial dump -> changed=false; t=5 has no transition -> changed=false;
+        // t=10 settles 0 -> 1 -> changed=true; t=20 transitions 1 -> 0 -> changed=true.
+        let c0 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![1],
+                time: 0,
+                formats: HashMap::new(),
+                include_changed: true,
+                include_radices: false,
+            })
+            .unwrap();
+        assert_eq!(c0.values[0].changed, Some(false));
+
+        let c5 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![1],
+                time: 5,
+                formats: HashMap::new(),
+                include_changed: true,
+                include_radices: false,
+            })
+            .unwrap();
+        assert_eq!(c5.values[0].bin, "0");
+        assert_eq!(c5.values[0].changed, Some(false));
+
+        let c10 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![1],
+                time: 10,
+                formats: HashMap::new(),
+                include_changed: true,
+                include_radices: false,
+            })
+            .unwrap();
+        assert_eq!(c10.values[0].bin, "1");
+        assert_eq!(c10.values[0].changed, Some(true));
+
         let _ = std::fs::remove_file(&delta_path);
+    }
+
+    #[test]
+    fn scopes_and_scoped_hierarchy_and_radices() {
+        let fst_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_tx.fst"
+        );
+        let vcd_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_tx_iverilog.vcd"
+        );
+        if !Path::new(fst_path).exists() || !Path::new(vcd_path).exists() {
+            return;
+        }
+
+        let mut engine = WaveformEngine::new();
+        engine.open(fst_path).expect("open uart_tx.fst");
+        let scopes = engine.scopes().expect("scopes");
+        assert!(
+            scopes.scopes.iter().any(|s| s.scope == "TOP.uart_tx" && s.leaf == "uart_tx" && s.signal_count >= 5),
+            "expected TOP.uart_tx scope, got {:?}",
+            scopes.scopes
+        );
+        let scoped = engine
+            .hierarchy(Some("TOP.uart_tx"))
+            .expect("scoped hierarchy");
+        assert!(scoped.signals.iter().all(|s| s.full_name.starts_with("TOP.uart_tx.")));
+        assert!(scoped.signals.iter().any(|s| s.name == "state"));
+
+        // Verify include_radices populates udec & sdec without affecting default callers
+        let state_sig = scoped.signals.iter().find(|s| s.name == "state").unwrap();
+        let rad = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![state_sig.id],
+                time: 0,
+                formats: HashMap::new(),
+                include_changed: true,
+                include_radices: true,
+            })
+            .expect("value_at with radices");
+        assert_eq!(rad.values[0].udec.as_deref(), Some("0"));
+        assert_eq!(rad.values[0].sdec.as_deref(), Some("0"));
+        assert!(rad.values[0].changed.is_some());
+
+        // Icarus VCD has tb_uart_tx.dut scope
+        engine.open(vcd_path).expect("open uart_tx_iverilog.vcd");
+        let iv_scopes = engine.scopes().expect("iv scopes");
+        assert!(
+            iv_scopes.scopes.iter().any(|s| s.scope == "tb_uart_tx.dut" && s.leaf == "dut"),
+            "expected tb_uart_tx.dut scope, got {:?}",
+            iv_scopes.scopes
+        );
     }
 }

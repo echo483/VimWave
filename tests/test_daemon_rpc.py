@@ -115,11 +115,43 @@ def main():
         assert r["result"]["freq_str"] is None, r
         assert r["result"]["clock_cycles"] is None, r
 
-        # 11. Final liveness ping
-        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping", "params": {}}))
+        # 11. wave/scopes + scoped wave/hierarchy + include_changed/include_radices
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 11, "method": "wave/scopes", "params": {}}))
+        assert len(r["result"]["scopes"]) >= 1, r
+        first_scope = r["result"]["scopes"][0]["scope"]
+
+        r = send_and_recv(
+            proc,
+            json.dumps({"jsonrpc": "2.0", "id": 12, "method": "wave/hierarchy", "params": {"scope": first_scope}}),
+        )
+        assert len(r["result"]["signals"]) == 7, r
+
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "wave/value_at",
+                    "params": {
+                        "signal_ids": [1],
+                        "time": 5,
+                        "formats": {},
+                        "include_changed": True,
+                        "include_radices": True,
+                    },
+                }
+            ),
+        )
+        v = r["result"]["values"][0]
+        assert v["changed"] is True, v
+        assert "udec" in v and "sdec" in v, v
+
+        # 12. Final liveness ping
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 14, "method": "ping", "params": {}}))
         assert r["result"]["status"] == "ok", r
 
-        print("PASS: all 11 stdio JSON-RPC robustness checks passed")
+        print("PASS: all 14 stdio JSON-RPC robustness checks passed")
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)

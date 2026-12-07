@@ -78,9 +78,27 @@ pub struct SignalInfo {
     pub var_type: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct HierarchyParams {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct HierarchyResult {
     pub signals: Vec<SignalInfo>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ScopeInfo {
+    pub scope: String,
+    pub leaf: String,
+    pub signal_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScopesResult {
+    pub scopes: Vec<ScopeInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +146,10 @@ pub struct ValueAtParams {
     pub time: u64,
     #[serde(default)]
     pub formats: HashMap<String, String>,
+    #[serde(default)]
+    pub include_changed: bool,
+    #[serde(default)]
+    pub include_radices: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,6 +161,12 @@ pub struct SignalSample {
     pub hex: String,
     pub display: String,
     pub kind: ValueKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdec: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
