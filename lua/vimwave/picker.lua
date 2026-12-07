@@ -1,9 +1,11 @@
---- Zero-dependency floating Scope Tree & Fuzzy Signal Picker.
---- Scales to 50,000+ net FPGA/ASIC hierarchies without loading flat signal tables into Lua:
----   - Tree mode   (`a` / :VimwavePicker) : O(1) lazy scope expansion via `wave/scopes { parent }`
----                                          + O(K) direct signals via `wave/hierarchy { scope }`
----   - Search mode (`/` / :VimwaveSearch) : daemon-side zero-alloc bounded top-K `wave/search_signals`
----                                          with monotonic `search_gen` stale-reply discarding
+--- Zero-dependency two-pane floating Scope Tree & live-as-you-type Fuzzy Signal Picker.
+---
+--- Layout:
+---   Top pane (1 line) : editable prompt buffer (`TextChangedI` -> debounced `wave/search_signals`)
+---   Bottom pane       : Scope Tree (`a`) or live-filtered fuzzy results (`/`)
+---
+--- Keeps Lua memory bounded on 50,000+ net chips by querying only expanded scopes
+--- (`wave/scopes { parent }`, `wave/hierarchy { scope }`) or bounded top-K search results.
 
 local config = require("vimwave.config")
 local rpc = require("vimwave.rpc")
@@ -24,19 +26,34 @@ local function watched_set(session)
   return set
 end
 
+local function stop_debounce()
+  if picker and picker.timer then
+    pcall(picker.timer.stop, picker.timer)
+    pcall(picker.timer.close, picker.timer)
+    picker.timer = nil
+  end
+end
+
 local function close_picker()
   if not picker then
     return
   end
-  if picker.win and vim.api.nvim_win_is_valid(picker.win) then
-    pcall(vim.api.nvim_win_close, picker.win, true)
-  end
+  stop_debounce()
+  local p = picker
   picker = nil
+  if vim.fn.mode() == "i" then
+    pcall(vim.cmd, "stopinsert")
+  end
+  if p.prompt_win and vim.api.nvim_win_is_valid(p.prompt_win) then
+    pcall(vim.api.nvim_win_close, p.prompt_win, true)
+  end
+  if p.win and vim.api.nvim_win_is_valid(p.win) then
+    pcall(vim.api.nvim_win_close, p.win, true)
+  end
 end
 
 M.close = close_picker
 
---- Fetches immediate child scopes of `parent` ("" for root) with per-session caching.
 local function fetch_child_scopes(session, parent)
   session.tree_children = session.tree_children or {}
   if session.tree_children[parent] then
@@ -50,7 +67,6 @@ local function fetch_child_scopes(session, parent)
   return res.scopes
 end
 
---- Fetches direct local signals of `scope` (O(K) on daemon) with per-session caching.
 local function fetch_scope_signals(session, scope)
   session.tree_signals = session.tree_signals or {}
   if session.tree_signals[scope] then
@@ -65,14 +81,10 @@ local function fetch_scope_signals(session, scope)
   return res.signals
 end
 
---- Flattens expanded tree nodes into display rows:
----   { kind = "scope", depth, scope, info }
----   { kind = "signal", depth, scope, signal }
 local function build_tree_rows(session, expanded)
   local rows = {}
   local function walk(parent, depth)
-    local children = fetch_child_scopes(session, parent)
-    for _, sc in ipairs(children) do
+    for _, sc in ipairs(fetch_child_scopes(session, parent)) do
       table.insert(rows, {
         kind = "scope",
         depth = depth,
@@ -83,8 +95,7 @@ local function build_tree_rows(session, expanded)
       if expanded[sc.scope] then
         walk(sc.scope, depth + 1)
         if (sc.signal_count or 0) > 0 then
-          local sigs = fetch_scope_signals(session, sc.scope)
-          for _, sig in ipairs(sigs) do
+          for _, sig in ipairs(fetch_scope_signals(session, sc.scope)) do
             table.insert(rows, {
               kind = "signal",
               depth = depth + 1,
@@ -98,6 +109,25 @@ local function build_tree_rows(session, expanded)
   end
   walk("", 0)
   return rows
+end
+
+local function update_prompt_title()
+  if not picker or not picker.prompt_win or not vim.api.nvim_win_is_valid(picker.prompt_win) then
+    return
+  end
+  local scope_tag = (picker.scope_prefix and picker.scope_prefix ~= "")
+    and ("scope: " .. picker.scope_prefix)
+    or "all scopes"
+  local title = (picker.mode == "search")
+    and string.format(
+      " Search [%s] (%d/%d%s) — type to filter, <Tab>:toggle, <CR>:add, <Esc>:list ",
+      scope_tag,
+      #picker.rows,
+      picker.search_total or 0,
+      picker.search_truncated and "+" or ""
+    )
+    or string.format(" Scope Tree [%s] — press / to search live, l/h:tree, <Space>:toggle, q:close ", scope_tag)
+  pcall(vim.api.nvim_win_set_config, picker.prompt_win, { title = title, title_pos = "left" })
 end
 
 local function render_picker()
@@ -117,7 +147,7 @@ local function render_picker()
   if picker.mode == "tree" then
     picker.rows = build_tree_rows(session, picker.expanded)
     table.insert(lines, string.format(
-      " Scope Tree │ %d total signals │ l/<CR>:expand/add  h:collapse  <Space>:toggle  /:search  q:close",
+      " Scope Tree │ %d signals │ l/<CR>:expand/add  h:collapse  <Space>:toggle  /:search  q:close",
       session.meta.num_signals or 0
     ))
     table.insert(lines, string.rep("─", math.max(20, picker.width)))
@@ -149,16 +179,15 @@ local function render_picker()
       or "all scopes"
     local trunc = picker.search_truncated and "+" or ""
     table.insert(lines, string.format(
-      " Search [%s]: \"%s\" │ %d/%d%s │ /:query  s:scope  t:tree  <Space>:toggle  <CR>:add  q:close",
+      " Results [%s] │ %d/%d%s │ <C-n>/<C-p>:move  <Tab>/<Space>:toggle  <CR>:add  t:tree  s:scope  q:close",
       scope_tag,
-      picker.query or "",
       #picker.rows,
       picker.search_total or 0,
       trunc
     ))
     table.insert(lines, string.rep("─", math.max(20, picker.width)))
     if #picker.rows == 0 then
-      table.insert(lines, "  (no matching signals — press `/` to refine query)")
+      table.insert(lines, "  (no matching signals)")
     else
       for _, row in ipairs(picker.rows) do
         local sig = row.signal
@@ -178,6 +207,7 @@ local function render_picker()
     local target = math.max(header_lines + 1, math.min(cur, max_lnum))
     pcall(vim.api.nvim_win_set_cursor, picker.win, { target, 0 })
   end
+  update_prompt_title()
 end
 
 local function current_row()
@@ -192,7 +222,16 @@ local function current_row()
   return picker.rows[idx], idx
 end
 
---- Runs a daemon-side `wave/search_signals` query with monotonic `search_gen` guard.
+local function move_selection(delta)
+  if not picker or not picker.win or not vim.api.nvim_win_is_valid(picker.win) or #picker.rows == 0 then
+    return
+  end
+  local cur = vim.api.nvim_win_get_cursor(picker.win)[1]
+  local next_l = math.max(3, math.min(2 + #picker.rows, cur + delta))
+  pcall(vim.api.nvim_win_set_cursor, picker.win, { next_l, 0 })
+end
+
+--- Queries `wave/search_signals` with monotonic `search_gen` stale-reply discarding.
 function M.run_search(query, opts)
   if not picker then
     return nil
@@ -207,11 +246,17 @@ function M.run_search(query, opts)
     picker.scope_prefix = opts.scope_prefix
   end
 
+  if picker.prompt_buf and vim.api.nvim_buf_is_valid(picker.prompt_buf) then
+    local cur_text = vim.api.nvim_buf_get_lines(picker.prompt_buf, 0, 1, false)[1] or ""
+    if cur_text ~= picker.query then
+      picker.syncing_prompt = true
+      vim.api.nvim_buf_set_lines(picker.prompt_buf, 0, -1, false, { picker.query })
+      picker.syncing_prompt = false
+    end
+  end
+
   local limit = (config.options.picker and config.options.picker.limit) or 100
-  local params = {
-    query = picker.query,
-    limit = limit,
-  }
+  local params = { query = picker.query, limit = limit }
   if picker.scope_prefix and picker.scope_prefix ~= "" then
     params.scope_prefix = picker.scope_prefix
   end
@@ -237,6 +282,9 @@ function M.run_search(query, opts)
     picker.search_total = res.total_matches or #sigs
     picker.search_truncated = res.truncated == true
     render_picker()
+    if picker.win and vim.api.nvim_win_is_valid(picker.win) and #rows > 0 then
+      pcall(vim.api.nvim_win_set_cursor, picker.win, { 3, 0 })
+    end
   end
 
   if (opts and opts.sync) or (config.options.async_render == false) then
@@ -247,6 +295,30 @@ function M.run_search(query, opts)
 
   rpc.request("wave/search_signals", params, apply_result)
   return nil
+end
+
+local function schedule_live_search()
+  if not picker or not picker.prompt_buf or not vim.api.nvim_buf_is_valid(picker.prompt_buf) then
+    return
+  end
+  local debounce_ms = (config.options.picker and config.options.picker.debounce_ms) or 15
+  local uv = vim.uv or vim.loop
+  if not uv or not uv.new_timer or debounce_ms <= 0 then
+    local text = vim.api.nvim_buf_get_lines(picker.prompt_buf, 0, 1, false)[1] or ""
+    M.run_search(text)
+    return
+  end
+  if not picker.timer then
+    picker.timer = uv.new_timer()
+  else
+    pcall(picker.timer.stop, picker.timer)
+  end
+  picker.timer:start(debounce_ms, 0, vim.schedule_wrap(function()
+    if picker and picker.prompt_buf and vim.api.nvim_buf_is_valid(picker.prompt_buf) then
+      local live = vim.api.nvim_buf_get_lines(picker.prompt_buf, 0, 1, false)[1] or ""
+      M.run_search(live)
+    end
+  end))
 end
 
 local function toggle_watch_signal(sig, keep_open)
@@ -342,19 +414,62 @@ function M.toggle_watch_current()
   return false
 end
 
-local function prompt_search()
-  if not picker then
+local function focus_prompt()
+  if not picker or not picker.prompt_win or not vim.api.nvim_win_is_valid(picker.prompt_win) then
     return
   end
-  local default_q = picker.query or ""
-  vim.ui.input({ prompt = "vimwave search signals: ", default = default_q }, function(input)
-    if input ~= nil and picker then
-      M.run_search(input)
-    end
-  end)
+  vim.api.nvim_set_current_win(picker.prompt_win)
+  if picker.mode ~= "search" then
+    local cur_q = vim.api.nvim_buf_get_lines(picker.prompt_buf, 0, 1, false)[1] or ""
+    M.run_search(cur_q)
+  end
+  vim.cmd("startinsert!")
 end
 
-local function set_picker_keymaps(buf)
+local function focus_results()
+  if not picker or not picker.win or not vim.api.nvim_win_is_valid(picker.win) then
+    return
+  end
+  if vim.fn.mode() == "i" then
+    pcall(vim.cmd, "stopinsert")
+  end
+  vim.api.nvim_set_current_win(picker.win)
+end
+
+local function set_prompt_keymaps(pbuf)
+  local imap = function(lhs, fn, desc)
+    vim.keymap.set("i", lhs, fn, { buffer = pbuf, silent = true, nowait = true, desc = desc })
+  end
+  local nmap = function(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, { buffer = pbuf, silent = true, nowait = true, desc = desc })
+  end
+
+  imap("<CR>", function() M.expand_or_select() end, "Watch highlighted signal and close")
+  imap("<Tab>", function() M.toggle_watch_current() end, "Toggle watch highlighted signal")
+  imap("<C-n>", function() move_selection(1) end, "Next search result")
+  imap("<Down>", function() move_selection(1) end, "Next search result")
+  imap("<C-p>", function() move_selection(-1) end, "Prev search result")
+  imap("<Up>", function() move_selection(-1) end, "Prev search result")
+  imap("<Esc>", focus_results, "Move to results list")
+  imap("<C-c>", close_picker, "Close picker")
+
+  nmap("<CR>", function() M.expand_or_select() end, "Watch highlighted signal")
+  nmap("<Esc>", close_picker, "Close picker")
+  nmap("q", close_picker, "Close picker")
+  nmap("j", focus_results, "Focus results list")
+  nmap("<Down>", focus_results, "Focus results list")
+
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    buffer = pbuf,
+    callback = function()
+      if picker and not picker.syncing_prompt then
+        schedule_live_search()
+      end
+    end,
+  })
+end
+
+local function set_results_keymaps(buf)
   local map = function(lhs, fn, desc)
     vim.keymap.set("n", lhs, fn, { buffer = buf, silent = true, nowait = true, desc = desc })
   end
@@ -370,7 +485,9 @@ local function set_picker_keymaps(buf)
   end, "Expand scope or add signal")
   map("h", M.collapse_or_parent, "Collapse scope or jump to parent")
   map("<Space>", M.toggle_watch_current, "Toggle watch signal without closing")
-  map("/", prompt_search, "Search signals via daemon fuzzy matcher")
+  map("<Tab>", M.toggle_watch_current, "Toggle watch signal without closing")
+  map("/", focus_prompt, "Live fuzzy search signals")
+  map("i", focus_prompt, "Live fuzzy search signals")
   map("t", function()
     if picker then
       picker.mode = "tree"
@@ -399,8 +516,8 @@ local function set_picker_keymaps(buf)
   map("<Esc>", close_picker, "Close picker")
 end
 
---- Opens the floating Scope Tree / Fuzzy Signal Picker.
---- `opts`: { mode = "tree" | "search", query = string?, scope_prefix = string?, sync = bool? }
+--- Opens the two-pane floating Scope Tree / live-as-you-type Fuzzy Signal Picker.
+--- `opts`: { mode = "tree" | "search", query = string?, scope_prefix = string?, sync = bool?, no_insert = bool? }
 function M.open(opts)
   opts = opts or {}
   local session = get_ui().get_session()
@@ -412,10 +529,31 @@ function M.open(opts)
   close_picker()
 
   local pcfg = config.options.picker or {}
-  local width = math.max(56, math.min(vim.o.columns - 6, math.floor(vim.o.columns * (pcfg.width_ratio or 0.72))))
-  local height = math.max(12, math.min(vim.o.lines - 6, math.floor(vim.o.lines * (pcfg.height_ratio or 0.65))))
-  local row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1)
+  local width = math.max(58, math.min(vim.o.columns - 6, math.floor(vim.o.columns * (pcfg.width_ratio or 0.72))))
+  local total_h = math.max(12, math.min(vim.o.lines - 6, math.floor(vim.o.lines * (pcfg.height_ratio or 0.65))))
+  local res_h = math.max(8, total_h - 3)
+  local top_row = math.max(1, math.floor((vim.o.lines - (res_h + 3)) / 2) - 1)
   local col = math.max(1, math.floor((vim.o.columns - width) / 2))
+
+  local pbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[pbuf].buftype = "nofile"
+  vim.bo[pbuf].bufhidden = "wipe"
+  vim.bo[pbuf].swapfile = false
+  vim.bo[pbuf].filetype = "vimwave_prompt"
+  vim.api.nvim_buf_set_lines(pbuf, 0, -1, false, { opts.query or "" })
+
+  local pwin = vim.api.nvim_open_win(pbuf, false, {
+    relative = "editor",
+    row = top_row,
+    col = col,
+    width = width,
+    height = 1,
+    style = "minimal",
+    border = "rounded",
+    title = " vimwave search ",
+    title_pos = "left",
+  })
+  vim.wo[pwin].wrap = false
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
@@ -425,19 +563,16 @@ function M.open(opts)
 
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
-    row = row,
+    row = top_row + 3,
     col = col,
     width = width,
-    height = height,
+    height = res_h,
     style = "minimal",
     border = "rounded",
-    title = " vimwave signal picker ",
-    title_pos = "center",
   })
   vim.wo[win].cursorline = true
   vim.wo[win].wrap = false
 
-  -- Auto-expand root scope when there is a single top-level root (e.g. TOP / tb / soc)
   local expanded = {}
   local roots = fetch_child_scopes(session, "")
   if #roots == 1 then
@@ -447,8 +582,10 @@ function M.open(opts)
   picker = {
     buf = buf,
     win = win,
+    prompt_buf = pbuf,
+    prompt_win = pwin,
     width = width,
-    height = height,
+    height = res_h,
     mode = opts.mode or "tree",
     expanded = expanded,
     rows = {},
@@ -457,14 +594,18 @@ function M.open(opts)
     search_gen = 0,
     search_total = 0,
     search_truncated = false,
+    syncing_prompt = false,
+    timer = nil,
   }
 
-  set_picker_keymaps(buf)
+  set_prompt_keymaps(pbuf)
+  set_results_keymaps(buf)
 
   if picker.mode == "search" then
     M.run_search(picker.query, { sync = opts.sync })
-    if not opts.query and not opts.no_prompt then
-      vim.schedule(prompt_search)
+    if not opts.no_insert then
+      vim.api.nvim_set_current_win(pwin)
+      vim.cmd("startinsert!")
     end
   else
     render_picker()

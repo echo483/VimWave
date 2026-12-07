@@ -53,6 +53,7 @@ M.defaults = {
     toggle_marker = "m",
     toggle_clock = "c",
     cycle_radix = "r",
+    pick_format = "f",
     add_signal = "a",
     search_signal = "/",
     remove_signal = "d",
@@ -91,6 +92,7 @@ M.defaults = {
   -- Floating Scope Tree & Daemon-Side Fuzzy Signal Picker options.
   picker = {
     limit = 100,
+    debounce_ms = 15,
     width_ratio = 0.72,
     height_ratio = 0.65,
   },

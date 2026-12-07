@@ -54,8 +54,11 @@ impl WaveformEngine {
         }
     }
 
-    pub fn translators(&self) -> Vec<String> {
-        self.translators.list_names()
+    pub fn translators(&self, width: Option<u32>) -> Vec<String> {
+        match width {
+            Some(w) => self.translators.list_names_for_width(w),
+            None => self.translators.list_names(),
+        }
     }
 
     pub fn load_mappings(&mut self, path_str: &str) -> Result<LoadMappingsResult, String> {

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::engine::WaveformEngine;
 use crate::protocol::{
     EdgeParams, HierarchyParams, LoadMappingsParams, MeasureParams, OpenParams, QueryWindowParams,
-    RpcRequest, RpcResponse, ScopesParams, SearchSignalsParams, ValueAtParams,
+    RpcRequest, RpcResponse, ScopesParams, SearchSignalsParams, TranslatorsParams, ValueAtParams,
 };
 
 /// Upper bound on a single NDJSON request line (16 MiB) to guard against OOM on malformed streams.
@@ -198,7 +198,15 @@ fn handle_request(
             .map_err(|e| format!("invalid params: {e}"))
             .and_then(|p| engine.load_mappings(&p.path))
             .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
-        "wave/translators" => Ok(json!({ "translators": engine.translators() })),
+        "wave/translators" => {
+            let parsed = if params.is_null() {
+                Ok(TranslatorsParams::default())
+            } else {
+                serde_json::from_value::<TranslatorsParams>(params)
+                    .map_err(|e| format!("invalid params: {e}"))
+            };
+            parsed.map(|p| json!({ "translators": engine.translators(p.width) }))
+        }
         _ => return RpcResponse::err(id, -32601, format!("unknown method '{method}'")),
     };
 

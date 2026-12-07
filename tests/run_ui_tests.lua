@@ -719,6 +719,46 @@ local m_ask = get_rtl_extmarks(gate_sv_buf)
 check(m_ask[19] and m_ask[19].text:find("s_ready=0", 1, true) ~= nil,
   "ask lane must show backpressure s_ready=0 at T=75: " .. tostring(m_ask[19] and m_ask[19].text))
 
+-- 8f. Width-aware `r` cycling, `fmt=` header readout, quant `q8.8` / `be_hex`,
+--     native cursor-row sync, and two-pane live prompt buffer filtering
+check(ui.watch_signal("TOP.order_gate_top.u_bid_lane.m_reject_code"), "watch 3-bit m_reject_code")
+ui.select_signal("TOP.order_gate_top.u_bid_lane.cur_pos")
+-- Cycling `r` on 16-bit cur_pos must NEVER land on 2-bit LANE_STATE or 3-bit REJECT_CODE
+for _ = 1, 8 do
+  ui.cycle_radix()
+  local hdr_cur = get_lines()[1]
+  check(hdr_cur:find("fmt=LANE_STATE", 1, true) == nil, "16-bit cur_pos must never cycle to 2-bit LANE_STATE: " .. hdr_cur)
+  check(hdr_cur:find("fmt=REJECT_CODE", 1, true) == nil, "16-bit cur_pos must never cycle to 3-bit REJECT_CODE: " .. hdr_cur)
+end
+-- Apply quant fixed-point q8.8 directly via pick_format(explicit) and verify header badge
+check(ui.pick_format("q8.8"), "apply q8.8 fixed-point format")
+check(get_lines()[1]:find("fmt=q8.8", 1, true) ~= nil, "header must show fmt=q8.8: " .. get_lines()[1])
+
+-- Cycling `r` on 3-bit m_reject_code MUST reach REJECT_CODE (and never 2-bit LANE_STATE)
+ui.select_signal("TOP.order_gate_top.u_bid_lane.m_reject_code")
+local reached_reject = false
+for _ = 1, 6 do
+  ui.cycle_radix()
+  local h = get_lines()[1]
+  check(h:find("fmt=LANE_STATE", 1, true) == nil, "3-bit m_reject_code must never cycle to 2-bit LANE_STATE: " .. h)
+  if h:find("fmt=REJECT_CODE", 1, true) then
+    reached_reject = true
+  end
+end
+check(reached_reject, "3-bit m_reject_code must reach REJECT_CODE via width-filtered `r`")
+
+-- Verify two-pane live prompt buffer reflects typed text and filters results cleanly
+check(picker.open({ mode = "search", query = "", sync = true, no_insert = true }), "open two-pane live search picker")
+local pst2 = picker.get_state()
+check(pst2 ~= nil and vim.api.nvim_buf_is_valid(pst2.prompt_buf) and vim.api.nvim_win_is_valid(pst2.prompt_win),
+  "two-pane picker must create visible prompt float above results")
+picker.run_search("bid rjct", { sync = true })
+local ptext = vim.api.nvim_buf_get_lines(pst2.prompt_buf, 0, 1, false)[1]
+check(ptext == "bid rjct", "prompt buffer must mirror active query, got " .. tostring(ptext))
+check(#pst2.rows >= 1 and pst2.rows[1].signal.full_name:find("reject_code", 1, true) ~= nil,
+  "live fuzzy search must show matching reject_code results immediately")
+picker.close()
+
 os.remove(big_vcd)
 os.remove(big_sv)
 os.remove(multi_vcd)

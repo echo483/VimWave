@@ -108,5 +108,13 @@ vim.api.nvim_create_user_command("VimwaveSearch", function(opts)
   require("vimwave").search_signals(q)
 end, {
   nargs = "?",
-  desc = "Open daemon-side fuzzy signal search picker",
+  desc = "Open live daemon-side fuzzy signal search picker",
+})
+
+vim.api.nvim_create_user_command("VimwaveFormat", function(opts)
+  local fmt = (opts.args and opts.args ~= "") and opts.args or nil
+  require("vimwave.ui").pick_format(fmt)
+end, {
+  nargs = "?",
+  desc = "Set or choose format/translator (hex, udec, sdec, be_hex, q16.16, .map) for selected signal",
 })

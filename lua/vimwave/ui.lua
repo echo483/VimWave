@@ -168,6 +168,13 @@ function M.refresh(opts)
       val_width = val_w,
       wave_cols = wave_cols,
     })
+    -- Sync Neovim's window cursor row to the selected track so native motions (G, gg, mouse, arrows) stay aligned.
+    if vim.api.nvim_win_is_valid(cur.win) and #tracks > 0 then
+      local target_row = 3 + clamp(selected_idx, 1, #tracks)
+      cur.syncing_cursor = true
+      pcall(vim.api.nvim_win_set_cursor, cur.win, { target_row, 0 })
+      cur.syncing_cursor = false
+    end
     cur.completed_gen = gen
     rtl.on_session_refresh(cur)
   end
@@ -446,9 +453,12 @@ function M.cycle_radix()
     return
   end
   local sig_id = session.watched[session.selected_idx]
-  local _, tr = rpc.request_sync("wave/translators", {})
-  local list = (tr and tr.translators) or { "hex", "bin", "udec", "sdec", "ascii" }
-  local cur = session.formats[sig_id] or "hex"
+  local sig = session.by_id[sig_id]
+  local width = sig and sig.width or nil
+  local _, tr = rpc.request_sync("wave/translators", width and { width = width } or {})
+  local list = (tr and tr.translators) or { "hex", "udec", "sdec", "bin" }
+  local default_fmt = (width and width <= 1) and "bin" or "hex"
+  local cur = session.formats[sig_id] or default_fmt
   local next_fmt = list[1]
   for i, name in ipairs(list) do
     if name == cur then
@@ -458,6 +468,52 @@ function M.cycle_radix()
   end
   session.formats[sig_id] = next_fmt
   M.refresh()
+end
+
+--- Opens a clean 1-key format/translator chooser for the selected track (width-filtered
+--- translators + quant fixed-point presets `q16.16`, `uq16.16`, `q8.8`, or custom `q<I>.<F>`).
+function M.pick_format(explicit_fmt)
+  if not session or #session.watched == 0 then
+    return false
+  end
+  local sig_id = session.watched[session.selected_idx]
+  local sig = session.by_id[sig_id]
+  if explicit_fmt and explicit_fmt ~= "" then
+    session.formats[sig_id] = explicit_fmt
+    M.refresh()
+    return true
+  end
+
+  local width = sig and sig.width or nil
+  local _, tr = rpc.request_sync("wave/translators", width and { width = width } or {})
+  local choices = vim.list_extend({}, (tr and tr.translators) or { "hex", "udec", "sdec", "bin" })
+  if not width or width >= 8 then
+    table.insert(choices, "q16.16")
+    table.insert(choices, "uq16.16")
+    table.insert(choices, "q8.8")
+    table.insert(choices, "custom q<I>.<F>...")
+  end
+
+  local label = sig and sig.name or ("#" .. tostring(sig_id))
+  vim.ui.select(choices, {
+    prompt = string.format("vimwave format for %s [%db]:", label, width or 0),
+  }, function(choice)
+    if not choice or not session then
+      return
+    end
+    if choice == "custom q<I>.<F>..." then
+      vim.ui.input({ prompt = "Fixed-point spec (e.g. q16.16, uq24.8, q12.4): " }, function(input)
+        if input and input ~= "" and session then
+          session.formats[sig_id] = vim.trim(input)
+          M.refresh()
+        end
+      end)
+    else
+      session.formats[sig_id] = choice
+      M.refresh()
+    end
+  end)
+  return true
 end
 
 function M.move_signal(delta)
@@ -655,14 +711,59 @@ local function set_keymaps(buf)
   map("prev_falling", function() M.jump_edge("prev", "falling") end, "Prev falling edge")
   map("toggle_marker", M.toggle_marker, "Toggle measurement marker")
   map("toggle_clock", M.toggle_clock, "Pin/unpin reference clock")
-  map("cycle_radix", M.cycle_radix, "Cycle signal radix/translator")
+  map("cycle_radix", M.cycle_radix, "Cycle width-compatible signal format")
+  map("pick_format", function() M.pick_format() end, "Pick signal format / fixed-point / mapping")
   map("add_signal", M.add_signal, "Open Scope Tree signal picker")
-  map("search_signal", function() M.search_signal() end, "Fuzzy search signals")
+  map("search_signal", function() M.search_signal() end, "Live fuzzy search signals")
   map("remove_signal", M.remove_signal, "Remove signal")
   map("goto_definition", function() rtl.goto_definition() end, "Jump to RTL signal declaration")
   map("toggle_rtl", function() rtl.toggle_annotations() end, "Toggle live RTL annotations")
   map("reload", M.reload, "Reload waveform from disk")
   map("close", M.close, "Close vimwave")
+
+  -- Intuitive arrow-key navigation + mouse click inside the waveform split
+  vim.keymap.set("n", "<Down>", function()
+    if session and #session.watched > 0 then
+      session.selected_idx = clamp(session.selected_idx + 1, 1, #session.watched)
+      M.refresh()
+    end
+  end, { buffer = buf, silent = true, nowait = true, desc = "Select next signal" })
+  vim.keymap.set("n", "<Up>", function()
+    if session and #session.watched > 0 then
+      session.selected_idx = clamp(session.selected_idx - 1, 1, #session.watched)
+      M.refresh()
+    end
+  end, { buffer = buf, silent = true, nowait = true, desc = "Select prev signal" })
+  vim.keymap.set("n", "<Left>", function() step_cursor(-1) end, { buffer = buf, silent = true, nowait = true, desc = "Step cursor left" })
+  vim.keymap.set("n", "<Right>", function() step_cursor(1) end, { buffer = buf, silent = true, nowait = true, desc = "Step cursor right" })
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if not session or pos.winid ~= session.win then
+      return
+    end
+    local changed = false
+    if #session.watched > 0 and pos.line >= 4 and pos.line <= (3 + #session.watched) then
+      session.selected_idx = pos.line - 3
+      changed = true
+    end
+    local label_w = config.options.label_width or 20
+    local val_w = config.options.val_width or 14
+    local wave_start = label_w + 1 + val_w + 2 -- 1-indexed screen col after `│`
+    local wave_cols = session.last_wave_cols or compute_wave_cols(session.win, label_w, val_w)
+    if pos.wincol >= wave_start and wave_cols > 0 then
+      local rel = clamp(pos.wincol - wave_start, 0, wave_cols - 1)
+      local span = math.max(0, session.t_end - session.t_start)
+      session.cursor_t = clamp(
+        session.t_start + math.floor((rel * span) / math.max(1, wave_cols - 1)),
+        session.meta.time_min,
+        session.meta.time_max
+      )
+      changed = true
+    end
+    if changed then
+      M.refresh()
+    end
+  end, { buffer = buf, silent = true, nowait = true, desc = "Click signal row or waveform timestamp" })
 end
 
 function M.open(path)
@@ -728,10 +829,31 @@ function M.open(path)
     vim.bo[buf].swapfile = false
     vim.bo[buf].filetype = "vimwave"
     vim.wo[win].wrap = false
+    vim.wo[win].cursorline = true
     vim.wo[win].number = false
     vim.wo[win].relativenumber = false
     vim.wo[win].signcolumn = "no"
     set_keymaps(buf)
+
+    vim.api.nvim_create_autocmd("CursorMoved", {
+      buffer = buf,
+      callback = function()
+        if not session or session.syncing_cursor or #session.watched == 0 then
+          return
+        end
+        if vim.api.nvim_get_current_win() ~= session.win then
+          return
+        end
+        local lnum = vim.api.nvim_win_get_cursor(session.win)[1]
+        if lnum >= 4 and lnum <= (3 + #session.watched) then
+          local idx = lnum - 3
+          if idx ~= session.selected_idx then
+            session.selected_idx = idx
+            M.refresh()
+          end
+        end
+      end,
+    })
 
     vim.api.nvim_create_autocmd("WinResized", {
       group = vim.api.nvim_create_augroup("VimwaveResize", { clear = true }),

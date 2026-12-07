@@ -181,11 +181,31 @@ def main():
         )
         assert "error" in r and "out of bounds" in r["error"]["message"], r
 
-        # 13. Final liveness ping
-        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 17, "method": "ping", "params": {}}))
+        # 13. Width-filtered wave/translators + quant fixed-point q16.16 & be_hex via wave/value_at
+        r = send_and_recv(
+            proc,
+            json.dumps({"jsonrpc": "2.0", "id": 17, "method": "wave/translators", "params": {"width": 1}}),
+        )
+        assert r["result"]["translators"] == ["bin"], r
+
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 18,
+                    "method": "wave/value_at",
+                    "params": {"signal_ids": [4], "time": 10, "formats": {"4": "be_hex"}},
+                }
+            ),
+        )
+        assert r["result"]["values"][0]["display"].startswith("0x"), r
+
+        # 14. Final liveness ping
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 19, "method": "ping", "params": {}}))
         assert r["result"]["status"] == "ok", r
 
-        print("PASS: all 17 stdio JSON-RPC robustness checks passed")
+        print("PASS: all 19 stdio JSON-RPC robustness checks passed")
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)

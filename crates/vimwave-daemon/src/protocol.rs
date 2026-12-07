@@ -245,6 +245,13 @@ pub struct MeasureResult {
     pub clock_cycles: Option<u64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct TranslatorsParams {
+    /// Optional signal bit-width to filter compatible translators (e.g. `Bits = N` `.map` files).
+    #[serde(default)]
+    pub width: Option<u32>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LoadMappingsParams {
     pub path: String,

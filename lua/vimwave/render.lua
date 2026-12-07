@@ -241,11 +241,15 @@ function M.draw(buf, view)
       hdr1 = hdr1 .. string.format(" [%d clk]", view.measure.clock_cycles)
     end
   end
+  local sel_track = view.tracks and view.tracks[view.selected_idx]
+  if sel_track then
+    hdr1 = hdr1 .. string.format(" │ fmt=%s", sel_track.format or "hex")
+  end
   table.insert(lines, hdr1)
   table.insert(highlights, { 0, 0, #hdr1, "VimwaveHeader" })
 
   -- Header line 2: keymap bar
-  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge m:mark c:clk r:radix a:tree /:find d:del gd:rtl s:ext R:reload q:quit"
+  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge m:mark c:clk r/f:fmt a:tree /:find d:del gd:rtl s:ext R:reload q:quit"
   table.insert(lines, hdr2)
   table.insert(highlights, { 1, 0, #hdr2, "Comment" })
 
