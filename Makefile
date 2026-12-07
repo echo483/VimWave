@@ -5,6 +5,7 @@ build:
 
 fixtures:
 	$(MAKE) -C fixtures/uart_tx all
+	$(MAKE) -C fixtures/order_gate all
 
 test-rust:
 	cargo test --release -- --nocapture
@@ -20,3 +21,4 @@ test: fixtures test-rust test-rpc test-ui
 clean:
 	cargo clean
 	$(MAKE) -C fixtures/uart_tx clean
+	$(MAKE) -C fixtures/order_gate clean

@@ -189,7 +189,7 @@ for i = 4, #uart_lines do
   if uart_lines[i]:find("state[1:0]", 1, true) then
     state_line = uart_lines[i]
   end
-  if uart_lines[i]:find("@clk", 1, true) then
+  if uart_lines[i]:match("@[^│]*clk") then
     clk_line = uart_lines[i]
   end
 end
@@ -670,6 +670,54 @@ check(s_reloaded.hierarchy_loaded == false, "reloaded 3,000-signal chip must sta
 local reloaded_id = s_reloaded.by_name["soc.cluster_2.lane_07.price"] and s_reloaded.by_name["soc.cluster_2.lane_07.price"].id
 check(reloaded_id ~= nil and s_reloaded.formats[reloaded_id] == "udec",
   "lazy reload must preserve watched signal and udec format by full_name")
+
+-- 8e. Real Verilator 5 quant-FPGA dual-lane risk gate fixture (auto-loaded .surfer/mappings,
+--     sibling-instance track label disambiguation, multi-instance RTL scope switching)
+vimwave.setup({
+  label_width = 28,
+  val_width = 16,
+  async_render = false,
+  default_watched_count = 0,
+  rtl = { live_extmarks = true, debounce_ms = 0 },
+})
+vim.api.nvim_set_current_win(sv_win)
+vim.cmd("edit " .. vim.fn.fnameescape(root .. "/fixtures/order_gate/risk_lane.sv"))
+local gate_sv_buf = vim.api.nvim_get_current_buf()
+check(ui.open(root .. "/fixtures/order_gate/order_gate.fst"), "open Verilator order_gate.fst")
+local s_gate = ui.get_session()
+check(s_gate.meta.timescale == "1ns", "order_gate.fst timescale must be 1ns, got " .. tostring(s_gate.meta.timescale))
+local has_reject_map = vim.tbl_contains(s_gate.meta.translators or {}, "REJECT_CODE")
+local has_state_map = vim.tbl_contains(s_gate.meta.translators or {}, "LANE_STATE")
+check(has_reject_map and has_state_map, "order_gate .surfer/mappings must auto-load REJECT_CODE & LANE_STATE")
+
+check(ui.watch_signal("TOP.order_gate_top.u_bid_lane.cur_pos"), "watch bid cur_pos")
+check(ui.watch_signal("TOP.order_gate_top.u_ask_lane.cur_pos"), "watch ask cur_pos")
+check(ui.set_format("TOP.order_gate_top.u_bid_lane.cur_pos", "udec"), "bid cur_pos udec")
+check(ui.set_format("TOP.order_gate_top.u_ask_lane.cur_pos", "udec"), "ask cur_pos udec")
+ui.goto_time(75)
+local gate_lines = get_lines()
+assert_tracks_aligned(gate_lines, 4)
+local saw_bid_lbl, saw_ask_lbl = false, false
+for i = 4, #gate_lines do
+  if gate_lines[i]:find("u_bid_lane.cur_pos", 1, true) then saw_bid_lbl = true end
+  if gate_lines[i]:find("u_ask_lane.cur_pos", 1, true) then saw_ask_lbl = true end
+end
+check(saw_bid_lbl and saw_ask_lbl, "sibling instances must auto-disambiguate labels (u_bid_lane.cur_pos vs u_ask_lane.cur_pos)")
+
+vim.api.nvim_win_call(sv_win, function()
+  vim.api.nvim_win_set_cursor(sv_win, { 19, 0 })
+  vim.cmd("normal! zz")
+end)
+
+check(vimwave.set_scope("TOP.order_gate_top.u_bid_lane", gate_sv_buf), "bind bid lane scope")
+local m_bid = get_rtl_extmarks(gate_sv_buf)
+check(m_bid[19] and m_bid[19].text:find("s_ready=1", 1, true) ~= nil,
+  "bid lane must not be stalled at T=75: " .. tostring(m_bid[19] and m_bid[19].text))
+
+check(vimwave.set_scope("TOP.order_gate_top.u_ask_lane", gate_sv_buf), "bind ask lane scope")
+local m_ask = get_rtl_extmarks(gate_sv_buf)
+check(m_ask[19] and m_ask[19].text:find("s_ready=0", 1, true) ~= nil,
+  "ask lane must show backpressure s_ready=0 at T=75: " .. tostring(m_ask[19] and m_ask[19].text))
 
 os.remove(big_vcd)
 os.remove(big_sv)

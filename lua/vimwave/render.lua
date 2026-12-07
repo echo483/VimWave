@@ -275,9 +275,43 @@ function M.draw(buf, view)
   end
 
   if #view.tracks == 0 then
-    local empty_msg = " (no signals watched — press 'a' to add from hierarchy)"
+    local empty_msg = " (no signals watched — press 'a' for scope tree or '/' to search)"
     table.insert(lines, empty_msg)
     table.insert(highlights, { header_lines, 0, #empty_msg, "Comment" })
+  end
+
+  -- Disambiguate colliding leaf names across sibling instances (e.g. u_bid_lane.cur_pos vs u_ask_lane.cur_pos)
+  local name_counts = {}
+  for _, tr in ipairs(view.tracks) do
+    name_counts[tr.name] = (name_counts[tr.name] or 0) + 1
+  end
+  local function display_label(track)
+    if (name_counts[track.name] or 0) <= 1 or not track.full_name then
+      return track.name
+    end
+    -- Include shortest distinguishing scope suffix (parent.leaf, expanding if needed)
+    local segs = vim.split(track.full_name, ".", { plain = true })
+    if #segs <= 1 then
+      return track.name
+    end
+    for depth = 2, #segs do
+      local tail = table.concat(segs, ".", #segs - depth + 1, #segs)
+      local unique = true
+      for _, other in ipairs(view.tracks) do
+        if other.id ~= track.id and other.full_name then
+          local o_segs = vim.split(other.full_name, ".", { plain = true })
+          local o_tail = table.concat(o_segs, ".", math.max(1, #o_segs - depth + 1), #o_segs)
+          if o_tail == tail then
+            unique = false
+            break
+          end
+        end
+      end
+      if unique then
+        return tail
+      end
+    end
+    return track.full_name
   end
 
   for idx, track in ipairs(view.tracks) do
@@ -286,7 +320,7 @@ function M.draw(buf, view)
     local is_clk = (view.clock_id == track.id)
     local tag = is_sel and ">" or " "
     local clk_mark = is_clk and "@" or " "
-    local name_str = tag .. clk_mark .. track.name
+    local name_str = tag .. clk_mark .. display_label(track)
     if track.width > 1 then
       name_str = name_str .. string.format("[%d:0]", track.width - 1)
     end

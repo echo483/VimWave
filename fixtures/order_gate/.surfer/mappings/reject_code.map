@@ -1,0 +1,8 @@
+# Surfer-compatible mapping for risk_lane::m_reject_code
+Name = REJECT_CODE
+Bits = 3
+0b000 OK
+0b001[error] ERR_COLLAR
+0b010[error] ERR_POS_LIM
+0b011[event] ERR_ZERO_QTY
+0b100[error] ERR_HALT

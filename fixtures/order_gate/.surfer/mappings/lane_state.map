@@ -1,0 +1,7 @@
+# Surfer-compatible mapping for risk_lane::lane_state
+Name = LANE_STATE
+Bits = 2
+0b00 ST_ARMED
+0b01 ST_ACTIVE
+0b10[event] ST_BACKPRESSURE
+0b11[error] ST_HALTED
