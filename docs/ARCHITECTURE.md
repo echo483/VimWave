@@ -73,40 +73,57 @@ Every invariant below is covered by automated Rust (`cargo test --release`) and 
 | `ping` | `{}` | `{ status, version }` |
 | `wave/open` | `{ path }` | `{ path, timescale, time_min, time_max, num_steps, num_signals, translators }` |
 | `wave/reload` | `{}` | Same as `wave/open` (preserves prior state on error) |
-| `wave/hierarchy` | `{ scope? }` | `{ signals: [{ id, full_name, name, width, var_type }] }` |
-| `wave/scopes` | `{}` | `{ scopes: [{ scope, leaf, signal_count }] }` |
+| `wave/hierarchy` | `{ scope? }` | `{ signals: [{ id, full_name, name, width, var_type }] }` (O(K) via pre-indexed scope map) |
+| `wave/scopes` | `{ parent?, include_empty? }` | `{ scopes: [{ scope, parent, leaf, signal_count, child_scope_count, total_signals }] }` (O(1) tree drill-down) |
+| `wave/search_signals` | `{ query, scope_prefix?, limit? }` | `{ total_matches, truncated, signals }` (zero-alloc byte scan + bounded min-heap `O(N log K)`) |
 | `wave/query_window` | `{ signal_ids, t_start, t_end, width, formats }` | `{ t_start, t_end, width, tracks: [{ id, name, full_name, width, var_type, format, cells }] }` |
 | `wave/value_at` | `{ signal_ids, time, formats, include_changed?, include_radices? }` | `{ time, values: [{ id, name, width, bin, hex, display, kind, changed?, udec?, sdec? }] }` |
 | `wave/edge` | `{ signal_id, time, direction, kind }` | `{ found, time, value }` |
 | `wave/measure` | `{ t_a, t_b, clock_id? }` | `{ t_a, t_b, delta_t, delta_str, freq_str?, clock_cycles? }` |
-| `wave/translators` | `{}` | `{ translators: [...] }` |
+| `wave/translators` | `{ width? }` | `{ translators: [...] }` (width-filtered when `width` provided) |
 | `wave/load_mappings` | `{ path }` | `{ loaded: [...], translators: [...] }` |
 
 ---
 
-## 4. Validation Suite (`make test`)
+## 4. Module Layout (Keep It Modular & Maintainable)
 
-1. **Verilator C++ FST & Icarus VCD Parity (`fixtures/uart_tx/`):** Synthesizable 8N1 SystemVerilog UART TX simulated in both Verilator 5 (`uart_tx.fst`) and Icarus Verilog (`uart_tx_iverilog.vcd`) with identical `tx_out` edge counts + `uart_state.map` FSM translator.
-2. **Torture VCD (`fixtures/edge_cases/edge_cases.vcd`):** 4-state `X`/`Z`, mixed-Z `0xAZ`, 128-bit bus, escaped GL `\gl_net.cell[0]`, `real` signal, 3-edge glitch.
-3. **Synthetic Scale & Safety Suite (`cargo test --release`):** 100,000-cycle / 200,000-timestep order-book pipeline stress test, delta-cycle settlement test, `u64::MAX` / OOM / corrupt-file recovery tests, 256-bit & 4-state `.map` parsing.
-4. **Stdio RPC Robustness (`tests/test_daemon_rpc.py`):** 11 live subprocess protocol edge cases.
-5. **Headless Neovim UI Suite (`tests/run_ui_tests.lua`):** End-to-end assertions across rendering, alignment, UTF-8 validity, `vim.NIL` safety, Surfer `.map` decoding, RTL-edit reload remapping, empty-state handling, and window reuse.
+| Module | Responsibility |
+| --- | --- |
+| `crates/vimwave-daemon/src/main.rs` | Bounded 16 MiB NDJSON framing, `catch_unwind` isolation, RPC router |
+| `crates/vimwave-daemon/src/protocol.rs` | Typed JSON-RPC 2.0 request/response structs |
+| `crates/vimwave-daemon/src/engine.rs` | `WaveformEngine` (`wellen`), scope/signal indices, exact `u128` LOD, settled delta cycles, O(1) clock counts |
+| `crates/vimwave-daemon/src/search.rs` | Zero-alloc ASCII-folded segment-aware fuzzy scorer + bounded min-heap top-K selection |
+| `crates/vimwave-daemon/src/translator.rs` | Surfer `ValueKind`, `.map` parser, arbitrary-width radices, exact `q<I>.<F>`/`uq<I>.<F>` fixed-point, `be_hex` |
+| `lua/vimwave/{config,rpc,render,ui,picker,init}.lua` | User config, non-blocking scheduled JSON-RPC, display-width renderer, pipelined async `render_gen` UI, two-pane live picker |
+| `lua/vimwave/rtl/{state,parse,annotate,actions}.lua` | Modular RTL linking: pure-Lua SV lexer + lazy scope resolver, async extmarks, `:VimwaveWatch`/`:VimwaveInspect`/`:VimwaveScope`/`gd` |
 
 ---
 
-## 5. Phased Roadmap
+## 5. Validation Suite (`make test`)
 
-- **M0 (Done):** Rust workspace + `vimwave-daemon` (`wellen 0.25.7`) + NDJSON JSON-RPC 2.0 + Verilator FST & edge-case VCD fixtures.
-- **M1 (Done — hardened baseline):**
-  - Full Neovim UI (`config`, `rpc`, `render`, `ui`, `init`, `plugin`), Surfer `ValueKind` + `.map` translators, exact `u128` monotonic LOD sweeps, O(1) clock counting, settled delta-cycle semantics, name-stable reloads, full Rust + RPC + headless Neovim test suite.
-- **M2a (Done — Live RTL ↔ Waveform Source Linking):**
-  - Zero-toolchain scope & identifier resolution (`lua/vimwave/rtl.lua`: explicit `b:vimwave_scope`, automatic leaf+overlap inference across Verilator & Icarus hierarchies, optional Treesitter/LSP upgrade hooks).
-  - Debounced, single-RPC batched `vimwave_rtl` extmarks honoring Surfer `.map` translators, `ValueKind` highlights, and cycle-change highlights (`VimwaveRtlChanged`).
-  - Bidirectional commands & keymaps: `:VimwaveWatch` (`<leader>wa`), `:VimwaveInspect` (`<leader>wi`), `:VimwaveScope` (`<leader>ws`), `:VimwaveAnnotate*`, plus waveform-split `gd` (goto declaration) and `s` (toggle RTL extmarks).
-- **M2b (Next — Hierarchy Browser, Search & Workspace Persistence):**
-  - **Hierarchy scope browser** (tree / fuzzy scope navigation for 5,000+ net designs) + **value / X / expression search** (`/` in time).
-  - **`.vimwave.json` workspace persistence**, `fs_event` auto-reload after sim runs, named markers (`ma`/`'a`), and clock-cycle grid shading.
-- **M3 (Protocol Decoders, Sim Runner & Surfer WCP Bridge):**
-  - Protocol decoder tracks (UART, SPI, I2C, AXI-Stream valid/ready).
-  - **Surfer WCP TCP bridge** (`:VimwaveSurfer`) for instant GUI handoff (`add_items`, `set_cursor`, `set_viewport_range`, `reload`).
-  - Integrated Verilator/cocotb runner → Neovim quickfix + automatic waveform reload.
+1. **Verilator FST & Icarus VCD Parity (`fixtures/uart_tx/`):** 8N1 UART TX cross-simulator parity + `uart_state.map`.
+2. **Dual-Lane Quant Risk Gate (`fixtures/order_gate/`):** Verilator 5 `1ns` FST with `u_bid_lane` / `u_ask_lane`, AXI-Stream backpressure, collar/position/halt rejects, and auto-loaded `.surfer/mappings/{lane_state,reject_code}.map`.
+3. **Torture VCD (`fixtures/edge_cases/edge_cases.vcd`):** 4-state `X`/`Z`, mixed-Z `0xAZ`, 128-bit bus, escaped GL `\gl_net.cell[0]`, `real`, 3-edge glitch.
+4. **Rust Scale & Safety Suite (`15` tests):** 100k-cycle pipeline stress, 50k-signal / 506-scope SoC search stress, settled delta cycles, `u64::MAX`/OOM/corrupt-file recovery, exact fixed-point & `be_hex`.
+5. **Stdio RPC Robustness (`19` checks)** + **Headless Neovim UI (`237` assertions)**.
+
+---
+
+## 6. Phased Roadmap
+
+- **M0 (Done):** Rust workspace + `vimwave-daemon` (`wellen 0.25.7`) + NDJSON JSON-RPC 2.0 + fixtures.
+- **M1 (Done):** Core Neovim UI, Surfer `ValueKind` + `.map` translators, exact `u128` monotonic LOD sweeps, O(1) clock counting, settled delta cycles, name-stable reloads.
+- **M2a (Done — Live RTL ↔ Waveform Source Linking):** Modular `rtl/{state,parse,annotate,actions}.lua`, zero-dep SV lexer + lazy-safe scope inference, debounced async extmarks, `:VimwaveWatch`/`:VimwaveInspect`/`:VimwaveScope`/`gd`.
+- **M2b Part 1 (Done — Scale, Syncing & Quant Translators):**
+  - O(1) Scope Tree `wave/scopes`, zero-alloc bounded-heap `wave/search_signals` (`5.2 ms` on 50k nets), lazy >2,000-net mode, two-pane live-as-you-type picker (`a` / `/`).
+  - Pipelined async `ui.refresh()` + monotonic `render_gen`, `vim.schedule` libuv re-entrancy fix, native cursor/mouse sync, sibling label disambiguation.
+  - Width-aware `r`/`f` format cycling, exact arbitrary-width `q<I>.<F>`/`uq<I>.<F>` fixed-point, `be_hex` network byte order, and Verilator dual-lane `order_gate` fixture.
+- **M2b Part 2 (Next — D2D Debugging & Memory Discipline):**
+  - **`wave/find` (`find.rs`):** Condition & handshake search in time (`valid==1 && ready==1`, `has_x`, `has_z`, `eq`/`neq` with `.map` labels) via k-way event-merge over `time_indices()`.
+  - **Clock-cycle grid shading:** Subtle alternating background tint (`VimwaveClkAlt`) on pinned clock periods when zoomed in.
+  - **Workspace persistence (`.vimwave.json`) + debounced `fs_event` auto-reload** + named markers (`m[a-z]` / `'[a-z]`).
+  - **Daemon memory & load optimization (tomorrow's walkthrough):** `load_signals_multi_threaded` + bounded LRU `unload_signals` cache.
+- **M3 (Ecosystem & Remote Scale):**
+  - **Remote sim-farm mode (`vimwave-daemon --listen` + `vim.uv.new_tcp()`):** Stream 30 KB LOD frames over SSH tunnel from 50 GB FSTs on headless Linux servers.
+  - **Surfer WCP TCP bridge (`:VimwaveSurfer`):** Push watched signals, viewport, and cursor `T` straight into Surfer when a bug outgrows a terminal split.
+  - **Protocol decoder tracks** (UART, SPI, I2C, AXI-Stream) + integrated Verilator/cocotb quickfix loop.
