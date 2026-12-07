@@ -407,31 +407,6 @@ local function lex_line(line, in_block_comment)
   return tokens, in_block_comment
 end
 
---- Optional Treesitter upgrade: extracts module name & declarations if a verilog/sv parser is installed.
-local function try_treesitter_augment(buf, parsed)
-  if not vim.treesitter or not vim.treesitter.get_parser then
-    return false
-  end
-  local ok, parser = pcall(vim.treesitter.get_parser, buf)
-  if not ok or not parser then
-    return false
-  end
-  local lang = parser:lang()
-  if lang ~= "verilog" and lang ~= "systemverilog" then
-    return false
-  end
-  local tok, trees = pcall(parser.parse, parser)
-  if not tok or not trees or not trees[1] then
-    return false
-  end
-  local root = trees[1]:root()
-  if not root then
-    return false
-  end
-  parsed.parser_used = "treesitter+lua_lexer"
-  return true
-end
-
 --- Parses an RTL buffer into modules, declarations, and per-line signal identifier lists.
 --- Results are cached by `changedtick` so repeated cursor scrubs do zero re-parsing.
 function M.parse_buffer(buf)
@@ -555,8 +530,6 @@ function M.parse_buffer(buf)
     parser_used = "lua_lexer",
   }
 
-  try_treesitter_augment(buf, parsed)
-
   state.parse_cache[buf] = { tick = tick, parsed = parsed }
   return parsed
 end
@@ -627,21 +600,6 @@ function M.resolve_scope(buf, session)
     score = best_score,
   }
   return best_scope, best_scope and "inferred" or "none"
-end
-
---- Optional LSP hook: returns true if a Verilog/SV LSP client is attached to `buf`.
-function M.has_hdl_lsp(buf)
-  if not vim.lsp or not vim.lsp.get_clients then
-    return false
-  end
-  local clients = vim.lsp.get_clients({ bufnr = buf })
-  for _, c in ipairs(clients) do
-    local n = (c.name or ""):lower()
-    if n:find("slang", 1, true) or n:find("verible", 1, true) or n:find("svls", 1, true) or n:find("verilog", 1, true) then
-      return true
-    end
-  end
-  return false
 end
 
 --- Clears RTL extmarks on a specific buffer or all loaded buffers.
@@ -917,7 +875,27 @@ function M.on_session_open(session)
   end
 
   local group = vim.api.nvim_create_augroup(augroup_name, { clear = true })
-  vim.api.nvim_create_autocmd({ "WinScrolled", "BufEnter", "BufWinEnter" }, {
+  -- Attach RTL buffer-local keymaps (<leader>wa/wi/ws) even when live_extmarks is disabled.
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      local b = vim.api.nvim_win_get_buf(win)
+      if M.is_rtl_buffer(b) then
+        M.attach_buffer_keymaps(b)
+      end
+    end
+  end
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
+    group = group,
+    callback = function(ev)
+      if get_session() and M.is_rtl_buffer(ev.buf) then
+        M.attach_buffer_keymaps(ev.buf)
+        if is_enabled() then
+          M.schedule_refresh()
+        end
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinScrolled", {
     group = group,
     callback = function(ev)
       if get_session() and is_enabled() and M.is_rtl_buffer(ev.buf) then
@@ -1085,10 +1063,15 @@ function M.inspect_under_cursor(buf)
     string.format("%s [%db] (%s)", sig.full_name, sig.width, sig.var_type),
     string.format("T = %d (%s)%s", session.cursor_t, session.meta.timescale, chg_tag),
     string.format("Value (%s): %s  [%s]", fmt, sample.display, sample.kind),
-    string.format("Hex: %s  │  Bin: %s", sample.hex, sample.bin),
-    string.format("Udec: %s  │  Sdec: %s", tostring(sample.udec or "-"), tostring(sample.sdec or "-")),
-    string.format("Edges: prev=%s  │  next=%s", prev_str, next_str),
   }
+  if #tostring(sample.bin or "") > 24 then
+    table.insert(card_lines, string.format("Hex: %s", sample.hex))
+    table.insert(card_lines, string.format("Bin: %s", sample.bin))
+  else
+    table.insert(card_lines, string.format("Hex: %s  │  Bin: %s", sample.hex, sample.bin))
+  end
+  table.insert(card_lines, string.format("Udec: %s  │  Sdec: %s", tostring(sample.udec or "-"), tostring(sample.sdec or "-")))
+  table.insert(card_lines, string.format("Edges: prev=%s  │  next=%s", prev_str, next_str))
 
   -- Close previous inspect float if open
   if state.inspect_win and vim.api.nvim_win_is_valid(state.inspect_win) then
@@ -1117,6 +1100,7 @@ function M.inspect_under_cursor(buf)
     focusable = false,
   })
   if ok_win then
+    vim.wo[fwin].wrap = true
     state.inspect_win = fwin
     state.inspect_buf = fbuf
     vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "BufLeave" }, {

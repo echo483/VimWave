@@ -24,6 +24,7 @@ pub struct WaveformEngine {
     timescale: Option<Timescale>,
     signals: Vec<SignalInfo>,
     scopes: Vec<ScopeInfo>,
+    scope_to_signals: HashMap<String, Vec<usize>>,
     id_to_ref: HashMap<u32, SignalRef>,
     id_to_info: HashMap<u32, SignalInfo>,
     loaded: HashSet<SignalRef>,
@@ -41,6 +42,7 @@ impl WaveformEngine {
             timescale: None,
             signals: Vec::new(),
             scopes: Vec::new(),
+            scope_to_signals: HashMap::new(),
             id_to_ref: HashMap::new(),
             id_to_info: HashMap::new(),
             loaded: HashSet::new(),
@@ -115,6 +117,7 @@ impl WaveformEngine {
 
         let mut signals = Vec::new();
         let mut scopes = Vec::new();
+        let mut scope_to_signals = HashMap::new();
         let mut id_to_ref = HashMap::new();
         let mut id_to_info = HashMap::new();
 
@@ -122,6 +125,7 @@ impl WaveformEngine {
             wf.hierarchy(),
             &mut signals,
             &mut scopes,
+            &mut scope_to_signals,
             &mut id_to_ref,
             &mut id_to_info,
         );
@@ -132,6 +136,7 @@ impl WaveformEngine {
         self.timescale = ts_opt;
         self.signals = signals;
         self.scopes = scopes;
+        self.scope_to_signals = scope_to_signals;
         self.id_to_ref = id_to_ref;
         self.id_to_info = id_to_info;
         self.loaded.clear();
@@ -164,11 +169,10 @@ impl WaveformEngine {
         let signals = match scope_filter {
             None => self.signals.clone(),
             Some(scope) => self
-                .signals
-                .iter()
-                .filter(|sig| signal_in_scope(&sig.full_name, &sig.name, scope))
-                .cloned()
-                .collect(),
+                .scope_to_signals
+                .get(scope)
+                .map(|idxs| idxs.iter().map(|&i| self.signals[i].clone()).collect())
+                .unwrap_or_default(),
         };
         Ok(HierarchyResult { signals })
     }
@@ -637,22 +641,11 @@ fn format_duration_and_freq(delta_t: u64, ts: Option<Timescale>) -> (String, Opt
     (delta_str, freq_str)
 }
 
-fn signal_in_scope(full_name: &str, name: &str, scope: &str) -> bool {
-    if scope.is_empty() {
-        full_name == name
-    } else {
-        full_name
-            .strip_prefix(scope)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .map(|rest| rest == name)
-            .unwrap_or(false)
-    }
-}
-
 fn collect_hierarchy(
     hier: &Hierarchy,
     signals: &mut Vec<SignalInfo>,
     scopes: &mut Vec<ScopeInfo>,
+    scope_to_signals: &mut HashMap<String, Vec<usize>>,
     id_to_ref: &mut HashMap<u32, SignalRef>,
     id_to_info: &mut HashMap<u32, SignalInfo>,
 ) {
@@ -665,6 +658,7 @@ fn collect_hierarchy(
             &mut next_id,
             signals,
             scopes,
+            scope_to_signals,
             id_to_ref,
             id_to_info,
         );
@@ -679,6 +673,7 @@ fn walk_scope(
     next_id: &mut u32,
     signals: &mut Vec<SignalInfo>,
     scopes: &mut Vec<ScopeInfo>,
+    scope_to_signals: &mut HashMap<String, Vec<usize>>,
     id_to_ref: &mut HashMap<u32, SignalRef>,
     id_to_info: &mut HashMap<u32, SignalInfo>,
 ) {
@@ -692,7 +687,7 @@ fn walk_scope(
         format!("{prefix}.{scope_name}")
     };
 
-    let mut local_count = 0usize;
+    let mut local_indices = Vec::new();
     for var_ref in scope.vars(hier) {
         let var = &hier[var_ref];
         let base_name = var.name(hier);
@@ -719,11 +714,12 @@ fn walk_scope(
         };
         id_to_ref.insert(id, var.signal_ref());
         id_to_info.insert(id, info.clone());
+        let sig_idx = signals.len();
         signals.push(info);
-        local_count += 1;
+        local_indices.push(sig_idx);
     }
 
-    if local_count > 0 {
+    if !local_indices.is_empty() {
         let leaf = full_prefix
             .rsplit('.')
             .next()
@@ -732,8 +728,12 @@ fn walk_scope(
         scopes.push(ScopeInfo {
             scope: full_prefix.clone(),
             leaf,
-            signal_count: local_count,
+            signal_count: local_indices.len(),
         });
+        scope_to_signals
+            .entry(full_prefix.clone())
+            .or_default()
+            .extend(local_indices);
     }
 
     for child in scope.scopes(hier) {
@@ -744,6 +744,7 @@ fn walk_scope(
             next_id,
             signals,
             scopes,
+            scope_to_signals,
             id_to_ref,
             id_to_info,
         );
@@ -799,9 +800,9 @@ fn sample_signal_with_changed(
         let prev = format_signal_value(&data.get_value_at(lo - 1));
         cur != prev
     } else {
-        // First recorded transition: treat t > tt[0] (transition from implicit 'x') as changed,
+        // First recorded transition: treat t > tt[0] leaving implicit all-'x' as changed,
         // while initial t == tt[0] dumpvars initialization is not a cycle-to-cycle change.
-        idx > 0 && cur != "x"
+        idx > 0 && !cur.bytes().all(|b| b == b'x' || b == b'X')
     };
     (cur, changed)
 }
