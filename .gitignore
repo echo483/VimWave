@@ -1,0 +1,7 @@
+/target/
+fixtures/uart_tx/obj_dir/
+fixtures/uart_tx/*.fst
+fixtures/uart_tx/*.vcd
+*.vvp
+*.swp
+.DS_Store

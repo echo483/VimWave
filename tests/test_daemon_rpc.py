@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""End-to-end stdio JSON-RPC 2.0 robustness test suite for vimwave-daemon."""
+
+import json
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "target", "release", "vimwave-daemon")
+EDGE_VCD = os.path.join(ROOT, "fixtures", "edge_cases", "edge_cases.vcd")
+
+
+def send_and_recv(proc, raw_line: str) -> dict:
+    proc.stdin.write(raw_line + "\n")
+    proc.stdin.flush()
+    out = proc.stdout.readline()
+    assert out, "daemon closed stdout unexpectedly"
+    return json.loads(out)
+
+
+def main():
+    assert os.path.exists(BIN), f"missing release binary: {BIN}"
+    proc = subprocess.Popen(
+        [BIN],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        # 1. Ping
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}))
+        assert r["result"]["status"] == "ok", r
+
+        # 2. Malformed JSON -> -32700 parse error, daemon stays alive
+        r = send_and_recv(proc, "{not valid json")
+        assert r["error"]["code"] == -32700, r
+
+        # 3. Wrong jsonrpc version -> -32600
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "1.0", "id": 2, "method": "ping", "params": {}}))
+        assert r["error"]["code"] == -32600, r
+
+        # 4. Unknown method -> -32601
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 3, "method": "wave/nope", "params": {}}))
+        assert r["error"]["code"] == -32601, r
+
+        # 5. Open real fixture
+        r = send_and_recv(
+            proc,
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "wave/open", "params": {"path": EDGE_VCD}}),
+        )
+        assert r["result"]["num_signals"] == 7, r
+        assert r["result"]["time_max"] == 30, r
+
+        # 6. Oversized window width rejected cleanly (no OOM)
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "wave/query_window",
+                    "params": {"signal_ids": [1], "t_start": 0, "t_end": 30, "width": 99999999, "formats": {}},
+                }
+            ),
+        )
+        assert "error" in r and "exceeds maximum" in r["error"]["message"], r
+
+        # 7. Invalid edge kind rejected cleanly
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "wave/edge",
+                    "params": {"signal_id": 1, "time": 0, "direction": "next", "kind": "typo"},
+                }
+            ),
+        )
+        assert "error" in r and "invalid edge kind" in r["error"]["message"], r
+
+        # 8. Unknown signal ID rejected cleanly
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "wave/value_at",
+                    "params": {"signal_ids": [99999], "time": 0, "formats": {}},
+                }
+            ),
+        )
+        assert "error" in r and "unknown signal id" in r["error"]["message"], r
+
+        # 9. Failed open preserves previous session
+        r = send_and_recv(
+            proc,
+            json.dumps({"jsonrpc": "2.0", "id": 8, "method": "wave/open", "params": {"path": "/nonexistent/x.fst"}}),
+        )
+        assert "error" in r, r
+
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 9, "method": "wave/hierarchy", "params": {}}))
+        assert len(r["result"]["signals"]) == 7, r
+
+        # 10. Measure with null clock_id + delta_t=0 returns null freq_str & null clock_cycles cleanly
+        r = send_and_recv(
+            proc,
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "wave/measure", "params": {"t_a": 10, "t_b": 10}}),
+        )
+        assert r["result"]["delta_t"] == 0, r
+        assert r["result"]["freq_str"] is None, r
+        assert r["result"]["clock_cycles"] is None, r
+
+        # 11. Final liveness ping
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping", "params": {}}))
+        assert r["result"]["status"] == "ok", r
+
+        print("PASS: all 11 stdio JSON-RPC robustness checks passed")
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+        stderr_out = proc.stderr.read().strip()
+        if stderr_out:
+            print(f"WARN stderr: {stderr_out}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

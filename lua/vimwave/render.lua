@@ -1,0 +1,334 @@
+local M = {}
+
+local ns = vim.api.nvim_create_namespace("vimwave")
+
+function M.setup_highlights()
+  local hl = vim.api.nvim_set_hl
+  hl(0, "VimwaveHeader", { link = "Title", default = true })
+  hl(0, "VimwaveLabel", { link = "Identifier", default = true })
+  hl(0, "VimwaveLabelSelected", { link = "CursorLineNr", default = true })
+  hl(0, "VimwaveValue", { link = "Number", default = true })
+  hl(0, "VimwaveNormal", { fg = "#98c379", default = true })
+  hl(0, "VimwaveUndef", { fg = "#e06c75", bold = true, default = true })
+  hl(0, "VimwaveHighImp", { fg = "#e5c07b", default = true })
+  hl(0, "VimwaveDontCare", { fg = "#5c6370", default = true })
+  hl(0, "VimwaveWeak", { fg = "#56b6c2", default = true })
+  hl(0, "VimwaveError", { fg = "#ff5555", bold = true, default = true })
+  hl(0, "VimwaveEvent", { fg = "#c678dd", bold = true, default = true })
+  hl(0, "VimwaveGlitch", { fg = "#c678dd", bold = true, default = true })
+  hl(0, "VimwaveCursor", { bg = "#3e4452", fg = "#ffffff", bold = true, default = true })
+  hl(0, "VimwaveMarker", { bg = "#2c3e50", fg = "#61afef", bold = true, default = true })
+end
+
+local KIND_HL = {
+  normal = "VimwaveNormal",
+  undef = "VimwaveUndef",
+  high_imp = "VimwaveHighImp",
+  dont_care = "VimwaveDontCare",
+  weak = "VimwaveWeak",
+  error = "VimwaveError",
+  event = "VimwaveEvent",
+}
+
+--- Display-width-exact padding and UTF-8-safe truncation (never truncates exact-fit strings).
+local function pad_right(s, width)
+  local len = vim.fn.strdisplaywidth(s)
+  if len <= width then
+    return s .. string.rep(" ", width - len)
+  end
+  if width <= 1 then
+    return "…"
+  end
+  local out = {}
+  local used = 0
+  local nchars = vim.fn.strchars(s)
+  for k = 0, nchars - 1 do
+    local ch = vim.fn.strcharpart(s, k, 1)
+    local cw = vim.fn.strdisplaywidth(ch)
+    if used + cw > width - 1 then
+      break
+    end
+    table.insert(out, ch)
+    used = used + cw
+  end
+  table.insert(out, "…")
+  used = used + 1
+  if used < width then
+    table.insert(out, string.rep(" ", width - used))
+  end
+  return table.concat(out)
+end
+
+--- Matches the daemon's integer column bucketing `[col * span / width, (col+1) * span / width)`.
+local function time_to_col(t, t_start, t_end, wave_cols)
+  if wave_cols <= 1 or t_end <= t_start then
+    return 0
+  end
+  if t < t_start or t > t_end then
+    return nil
+  end
+  if t == t_end then
+    return wave_cols - 1
+  end
+  local col = math.floor(((t - t_start) * wave_cols) / (t_end - t_start))
+  return math.max(0, math.min(wave_cols - 1, col))
+end
+
+local function is_scalar_bit_track(track)
+  return track.width == 1 and track.var_type ~= "Real" and track.var_type ~= "String"
+end
+
+local function render_1bit_cells(cells)
+  local chars = {}
+  local hls = {}
+  local prev_end = nil
+  for i, c in ipairs(cells) do
+    local ch, hl_group
+    local changed = (c.start_val ~= c.end_val) or (prev_end ~= nil and prev_end ~= c.end_val)
+    if c.transitions and c.transitions >= 2 then
+      ch = "▒"
+      hl_group = "VimwaveGlitch"
+    elseif c.kind == "undef" then
+      ch = "╳"
+      hl_group = "VimwaveUndef"
+    elseif c.kind == "high_imp" then
+      ch = "┄"
+      hl_group = "VimwaveHighImp"
+    elseif changed then
+      if c.end_val == "1" then
+        ch = "╱"
+      elseif c.end_val == "0" then
+        ch = "╲"
+      else
+        ch = "╳"
+      end
+      hl_group = KIND_HL[c.kind] or "VimwaveNormal"
+    else
+      if c.end_val == "1" then
+        ch = "▔"
+      elseif c.end_val == "0" then
+        ch = "▁"
+      else
+        ch = "─"
+      end
+      hl_group = KIND_HL[c.kind] or "VimwaveNormal"
+    end
+    chars[i] = ch
+    hls[i] = hl_group
+    prev_end = c.end_val
+  end
+  return chars, hls
+end
+
+local function render_bus_cells(cells)
+  local n = #cells
+  local chars = {}
+  local hls = {}
+  local i = 1
+  while i <= n do
+    local c = cells[i]
+    if c.transitions and c.transitions >= 2 then
+      chars[i] = "▒"
+      hls[i] = "VimwaveGlitch"
+      i = i + 1
+    else
+      local run_start = i
+      local val = c.display
+      local hl_group = KIND_HL[c.kind] or "VimwaveNormal"
+      i = i + 1
+      while i <= n do
+        local nc = cells[i]
+        if (nc.transitions and nc.transitions >= 2) or nc.display ~= val or nc.start_val ~= nc.end_val then
+          break
+        end
+        i = i + 1
+      end
+      local run_len = i - run_start
+      if run_len == 1 then
+        chars[run_start] = "╳"
+        hls[run_start] = hl_group
+      else
+        chars[run_start] = run_start == 1 and "═" or "╳"
+        hls[run_start] = hl_group
+        local avail = run_len - 1
+        local label_chars = {}
+        local val_len = vim.fn.strchars(val)
+        if val_len <= avail then
+          for k = 0, val_len - 1 do
+            table.insert(label_chars, vim.fn.strcharpart(val, k, 1))
+          end
+        elseif avail >= 2 then
+          for k = 0, avail - 2 do
+            table.insert(label_chars, vim.fn.strcharpart(val, k, 1))
+          end
+          table.insert(label_chars, "…")
+        end
+        for k = 1, avail do
+          local idx = run_start + k
+          if k <= #label_chars then
+            chars[idx] = label_chars[k]
+          else
+            chars[idx] = "═"
+          end
+          hls[idx] = hl_group
+        end
+      end
+    end
+  end
+  return chars, hls
+end
+
+--- Appends coalesced highlight spans for a track's waveform cells (cuts extmark calls ~10-20x).
+local function push_coalesced_cell_hls(highlights, row, start_byte, chars, cell_hls, cursor_col, marker_col)
+  local byte_pos = start_byte
+  local span_start = nil
+  local span_hl = nil
+
+  for col_i = 1, #chars do
+    local ch_len = #chars[col_i]
+    local hl_group = cell_hls[col_i]
+    if cursor_col ~= nil and (col_i - 1) == cursor_col then
+      hl_group = "VimwaveCursor"
+    elseif marker_col ~= nil and (col_i - 1) == marker_col then
+      hl_group = "VimwaveMarker"
+    end
+
+    if hl_group ~= span_hl then
+      if span_hl ~= nil then
+        table.insert(highlights, { row, span_start, byte_pos, span_hl })
+      end
+      span_start = byte_pos
+      span_hl = hl_group
+    end
+    byte_pos = byte_pos + ch_len
+  end
+  if span_hl ~= nil then
+    table.insert(highlights, { row, span_start, byte_pos, span_hl })
+  end
+end
+
+--- Renders header, ruler, and all signal tracks into `buf`.
+function M.draw(buf, view)
+  M.setup_highlights()
+
+  local label_w = view.label_width or 20
+  local val_w = view.val_width or 14
+  local prefix_w = label_w + 1 + val_w + 1
+  local wave_cols = view.wave_cols
+
+  local lines = {}
+  local highlights = {}
+
+  -- Header line 1: file, timescale, window, cursor, measurement
+  local fname = vim.fn.fnamemodify(view.meta.path, ":t")
+  local hdr1 = string.format(
+    " vimwave │ %s (%s) │ win [%d..%d] │ T=%d",
+    fname,
+    view.meta.timescale,
+    view.t_start,
+    view.t_end,
+    view.cursor_t
+  )
+  if view.marker_t ~= nil and view.measure then
+    hdr1 = hdr1 .. string.format(" │ M=%d Δt=%s", view.marker_t, view.measure.delta_str)
+    if view.measure.freq_str ~= nil and view.measure.freq_str ~= vim.NIL then
+      hdr1 = hdr1 .. string.format(" (%s)", view.measure.freq_str)
+    end
+    if view.measure.clock_cycles ~= nil and view.measure.clock_cycles ~= vim.NIL then
+      hdr1 = hdr1 .. string.format(" [%d clk]", view.measure.clock_cycles)
+    end
+  end
+  table.insert(lines, hdr1)
+  table.insert(highlights, { 0, 0, #hdr1, "VimwaveHeader" })
+
+  -- Header line 2: keymap bar
+  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge W/B:rise e/E:fall m:mark c:clk r:radix a/d:sig J/K:move R:reload q:quit"
+  table.insert(lines, hdr2)
+  table.insert(highlights, { 1, 0, #hdr2, "Comment" })
+
+  -- Header line 3: time ruler
+  local ruler_prefix = string.rep(" ", prefix_w)
+  local ruler_chars = {}
+  for c = 1, wave_cols do
+    ruler_chars[c] = "─"
+  end
+  local cursor_col = time_to_col(view.cursor_t, view.t_start, view.t_end, wave_cols)
+  local marker_col = view.marker_t and time_to_col(view.marker_t, view.t_start, view.t_end, wave_cols) or nil
+  if marker_col ~= nil then
+    ruler_chars[marker_col + 1] = "M"
+  end
+  if cursor_col ~= nil then
+    ruler_chars[cursor_col + 1] = "▼"
+  end
+  table.insert(lines, ruler_prefix .. table.concat(ruler_chars))
+
+  local header_lines = #lines
+
+  local val_by_id = {}
+  if view.cursor_values then
+    for _, v in ipairs(view.cursor_values) do
+      val_by_id[v.id] = v
+    end
+  end
+
+  if #view.tracks == 0 then
+    local empty_msg = " (no signals watched — press 'a' to add from hierarchy)"
+    table.insert(lines, empty_msg)
+    table.insert(highlights, { header_lines, 0, #empty_msg, "Comment" })
+  end
+
+  for idx, track in ipairs(view.tracks) do
+    local row = header_lines + idx - 1
+    local is_sel = (idx == view.selected_idx)
+    local is_clk = (view.clock_id == track.id)
+    local tag = is_sel and ">" or " "
+    local clk_mark = is_clk and "@" or " "
+    local name_str = tag .. clk_mark .. track.name
+    if track.width > 1 then
+      name_str = name_str .. string.format("[%d:0]", track.width - 1)
+    end
+    local label_col = pad_right(name_str, label_w)
+
+    local sample = val_by_id[track.id]
+    local val_str = sample and sample.display or ""
+    local val_col = pad_right(val_str, val_w)
+
+    local chars, cell_hls
+    if is_scalar_bit_track(track) then
+      chars, cell_hls = render_1bit_cells(track.cells)
+    else
+      chars, cell_hls = render_bus_cells(track.cells)
+    end
+
+    local prefix = label_col .. " " .. val_col .. "│"
+    table.insert(lines, prefix .. table.concat(chars))
+
+    table.insert(highlights, { row, 0, #label_col, is_sel and "VimwaveLabelSelected" or "VimwaveLabel" })
+    local val_start = #label_col + 1
+    local val_hl = (sample and KIND_HL[sample.kind]) or "VimwaveValue"
+    table.insert(highlights, { row, val_start, val_start + #val_col, val_hl })
+
+    push_coalesced_cell_hls(highlights, row, #prefix, chars, cell_hls, cursor_col, marker_col)
+  end
+
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  for _, h in ipairs(highlights) do
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, h[1], h[2], {
+      end_col = h[3],
+      hl_group = h[4],
+      priority = 100,
+    })
+  end
+
+  return {
+    header_lines = header_lines,
+    label_width = label_w,
+    wave_cols = wave_cols,
+  }
+end
+
+return M

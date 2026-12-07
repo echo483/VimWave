@@ -1,0 +1,1203 @@
+use std::collections::{HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+use wellen::{
+    Hierarchy, LoadOptions, ScopeRef, SignalRef, SignalValueRef, TimeTableIdx, Timescale,
+    TimescaleUnit, simple::Waveform,
+};
+
+use crate::protocol::{
+    EdgeParams, EdgeResult, HierarchyResult, LoadMappingsResult, MeasureParams, MeasureResult,
+    OpenResult, QueryWindowParams, QueryWindowResult, SignalInfo, SignalSample, TrackWindow,
+    ValueAtParams, ValueAtResult, WindowCell,
+};
+use crate::translator::{MappingTranslator, TranslatorRegistry, format_hex};
+
+/// Resource safety caps to prevent OOM on malformed/hostile RPC inputs.
+const MAX_WINDOW_WIDTH: usize = 4096;
+const MAX_SIGNALS_PER_QUERY: usize = 512;
+
+pub struct WaveformEngine {
+    path: Option<PathBuf>,
+    waveform: Option<Waveform>,
+    timescale: Option<Timescale>,
+    signals: Vec<SignalInfo>,
+    id_to_ref: HashMap<u32, SignalRef>,
+    id_to_info: HashMap<u32, SignalInfo>,
+    loaded: HashSet<SignalRef>,
+    translators: TranslatorRegistry,
+}
+
+impl WaveformEngine {
+    pub fn new() -> Self {
+        let mut translators = TranslatorRegistry::new();
+        translators.load_dir(Path::new(".surfer/mappings"));
+        translators.load_dir(Path::new(".vimwave/mappings"));
+        Self {
+            path: None,
+            waveform: None,
+            timescale: None,
+            signals: Vec::new(),
+            id_to_ref: HashMap::new(),
+            id_to_info: HashMap::new(),
+            loaded: HashSet::new(),
+            translators,
+        }
+    }
+
+    pub fn translators(&self) -> Vec<String> {
+        self.translators.list_names()
+    }
+
+    pub fn load_mappings(&mut self, path_str: &str) -> Result<LoadMappingsResult, String> {
+        let p = Path::new(path_str);
+        let loaded = if p.is_dir() {
+            self.translators.load_dir(p)
+        } else if p.is_file() {
+            let map = MappingTranslator::load_file(p)?;
+            let name = map.name.clone();
+            self.translators.register_mapping(map);
+            vec![name]
+        } else {
+            return Err(format!("mapping path not found: '{path_str}'"));
+        };
+        Ok(LoadMappingsResult {
+            loaded,
+            translators: self.translators.list_names(),
+        })
+    }
+
+    /// Opens a waveform file safely. Pre-checks readability so `wellen` never panics on
+    /// missing files, and isolates parser panics on truncated/mid-write dumps so any
+    /// previously open waveform remains intact.
+    pub fn open(&mut self, path: &str) -> Result<OpenResult, String> {
+        let meta_fs = std::fs::metadata(path)
+            .map_err(|e| format!("failed to open waveform '{path}': {e}"))?;
+        if !meta_fs.is_file() {
+            return Err(format!("waveform path is not a regular file: '{path}'"));
+        }
+        std::fs::File::open(path)
+            .map_err(|e| format!("failed to open waveform '{path}': {e}"))?;
+
+        let opts = LoadOptions {
+            multi_thread: true,
+            remove_scopes_with_empty_name: false,
+        };
+        let wf = match panic::catch_unwind(AssertUnwindSafe(|| {
+            wellen::simple::read_with_options(path, &opts)
+        })) {
+            Ok(Ok(w)) => w,
+            Ok(Err(e)) => return Err(format!("failed to open waveform '{path}': {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "parser panicked while reading '{path}' (file may be truncated or mid-write)"
+                ));
+            }
+        };
+
+        if let Some(parent) = Path::new(path).parent() {
+            self.translators.load_dir(&parent.join(".surfer/mappings"));
+            self.translators.load_dir(&parent.join(".vimwave/mappings"));
+        }
+
+        let ts_opt = wf.hierarchy().timescale();
+        let timescale = ts_opt
+            .map(format_timescale)
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let tt = wf.time_table();
+        let time_min = tt.first().copied().unwrap_or(0);
+        let time_max = tt.last().copied().unwrap_or(0);
+        let num_steps = tt.len();
+
+        let mut signals = Vec::new();
+        let mut id_to_ref = HashMap::new();
+        let mut id_to_info = HashMap::new();
+
+        collect_hierarchy(wf.hierarchy(), &mut signals, &mut id_to_ref, &mut id_to_info);
+
+        let num_signals = signals.len();
+        self.path = Some(PathBuf::from(path));
+        self.waveform = Some(wf);
+        self.timescale = ts_opt;
+        self.signals = signals;
+        self.id_to_ref = id_to_ref;
+        self.id_to_info = id_to_info;
+        self.loaded.clear();
+
+        Ok(OpenResult {
+            path: path.to_string(),
+            timescale,
+            time_min,
+            time_max,
+            num_steps,
+            num_signals,
+            translators: self.translators.list_names(),
+        })
+    }
+
+    pub fn reload(&mut self) -> Result<OpenResult, String> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| "no waveform currently open".to_string())?
+            .to_string_lossy()
+            .into_owned();
+        self.open(&path)
+    }
+
+    pub fn hierarchy(&self) -> Result<HierarchyResult, String> {
+        if self.waveform.is_none() {
+            return Err("no waveform open".to_string());
+        }
+        Ok(HierarchyResult {
+            signals: self.signals.clone(),
+        })
+    }
+
+    fn ensure_loaded(&mut self, signal_ids: &[u32]) -> Result<(), String> {
+        if signal_ids.len() > MAX_SIGNALS_PER_QUERY {
+            return Err(format!(
+                "too many signals in single query ({} > {MAX_SIGNALS_PER_QUERY})",
+                signal_ids.len()
+            ));
+        }
+        let wf = self
+            .waveform
+            .as_mut()
+            .ok_or_else(|| "no waveform open".to_string())?;
+
+        let mut to_load = Vec::new();
+        for id in signal_ids {
+            let sref = *self
+                .id_to_ref
+                .get(id)
+                .ok_or_else(|| format!("unknown signal id {id}"))?;
+            if !self.loaded.contains(&sref) {
+                to_load.push(sref);
+            }
+        }
+
+        if !to_load.is_empty() {
+            wf.load_signals(&to_load);
+            for sref in to_load {
+                self.loaded.insert(sref);
+            }
+        }
+        Ok(())
+    }
+
+    /// O(width * log N) server-side LOD window query with exact u128 column math.
+    /// Zero float precision loss on multi-billion-tick femtosecond dumps, zero u64 overflow.
+    pub fn query_window(&mut self, params: QueryWindowParams) -> Result<QueryWindowResult, String> {
+        if params.width > MAX_WINDOW_WIDTH {
+            return Err(format!(
+                "window width {} exceeds maximum ({MAX_WINDOW_WIDTH})",
+                params.width
+            ));
+        }
+        let width = params.width.max(1);
+        let t_start = params.t_start;
+        let t_end = params.t_end.max(t_start);
+
+        self.ensure_loaded(&params.signal_ids)?;
+
+        let wf = self
+            .waveform
+            .as_ref()
+            .ok_or_else(|| "no waveform open".to_string())?;
+        let tt = wf.time_table();
+
+        let mut tracks = Vec::with_capacity(params.signal_ids.len());
+        let span = u128::from(t_end.saturating_sub(t_start));
+        let w128 = width as u128;
+
+        let mut col_bounds: Vec<(TimeTableIdx, TimeTableIdx)> = Vec::with_capacity(width);
+        for col in 0..width {
+            let off_start = ((col as u128) * span) / w128;
+            let off_end = (((col + 1) as u128) * span) / w128;
+            let c_start = t_start.saturating_add(off_start as u64);
+            let c_end = t_start.saturating_add(off_end as u64).max(c_start);
+            col_bounds.push((time_to_idx(tt, c_start), time_to_idx(tt, c_end)));
+        }
+
+        for id in params.signal_ids {
+            let sref = *self
+                .id_to_ref
+                .get(&id)
+                .ok_or_else(|| format!("unknown signal id {id}"))?;
+            let info = self
+                .id_to_info
+                .get(&id)
+                .ok_or_else(|| format!("missing signal info for id {id}"))?;
+            let sig = wf
+                .get_signal(sref)
+                .ok_or_else(|| format!("signal id {id} not loaded"))?;
+            let fmt = params
+                .formats
+                .get(&id.to_string())
+                .map(String::as_str)
+                .unwrap_or("hex");
+
+            let time_indices = sig.time_indices();
+            let data = sig.data();
+            let mut cells = Vec::with_capacity(width);
+            let mut search_base = 0usize;
+
+            for &(idx_start, idx_end) in &col_bounds {
+                // Monotonic shrinking-slice binary search over sorted time_indices
+                let lo = search_base
+                    + time_indices[search_base..].partition_point(|&ti| ti <= idx_start);
+                let hi = lo + time_indices[lo..].partition_point(|&ti| ti <= idx_end);
+                search_base = hi;
+
+                // Settled (final delta-cycle) values at idx_start and idx_end in O(1)
+                let start_val = if lo > 0 {
+                    format_signal_value(&data.get_value_at(lo - 1))
+                } else {
+                    "x".to_string()
+                };
+                let end_val = if hi > 0 {
+                    format_signal_value(&data.get_value_at(hi - 1))
+                } else {
+                    "x".to_string()
+                };
+
+                let transitions = if idx_end > idx_start {
+                    hi.saturating_sub(lo).min(u32::MAX as usize) as u32
+                } else {
+                    0
+                };
+
+                let translated = self.translators.translate(fmt, &end_val, info.width);
+
+                cells.push(WindowCell {
+                    start_val,
+                    end_val,
+                    display: translated.text,
+                    kind: translated.kind,
+                    transitions,
+                });
+            }
+
+            tracks.push(TrackWindow {
+                id,
+                name: info.name.clone(),
+                full_name: info.full_name.clone(),
+                width: info.width,
+                var_type: info.var_type.clone(),
+                format: fmt.to_string(),
+                cells,
+            });
+        }
+
+        Ok(QueryWindowResult {
+            t_start,
+            t_end,
+            width,
+            tracks,
+        })
+    }
+
+    pub fn value_at(&mut self, params: ValueAtParams) -> Result<ValueAtResult, String> {
+        self.ensure_loaded(&params.signal_ids)?;
+
+        let wf = self
+            .waveform
+            .as_ref()
+            .ok_or_else(|| "no waveform open".to_string())?;
+        let tt = wf.time_table();
+        let idx = time_to_idx(tt, params.time);
+
+        let mut values = Vec::with_capacity(params.signal_ids.len());
+        for id in params.signal_ids {
+            let sref = *self
+                .id_to_ref
+                .get(&id)
+                .ok_or_else(|| format!("unknown signal id {id}"))?;
+            let info = self
+                .id_to_info
+                .get(&id)
+                .ok_or_else(|| format!("missing signal info for id {id}"))?;
+            let sig = wf
+                .get_signal(sref)
+                .ok_or_else(|| format!("signal id {id} not loaded"))?;
+            let bin = sample_signal(sig, idx);
+            let hex = format_hex(&bin);
+            let fmt = params
+                .formats
+                .get(&id.to_string())
+                .map(String::as_str)
+                .unwrap_or("hex");
+            let translated = self.translators.translate(fmt, &bin, info.width);
+            values.push(SignalSample {
+                id,
+                name: info.name.clone(),
+                width: info.width,
+                bin,
+                hex,
+                display: translated.text,
+                kind: translated.kind,
+            });
+        }
+
+        Ok(ValueAtResult {
+            time: params.time,
+            values,
+        })
+    }
+
+    /// O(log N) edge search using binary search over `Signal::time_indices()`.
+    pub fn edge(&mut self, params: EdgeParams) -> Result<EdgeResult, String> {
+        if !matches!(params.kind.as_str(), "any" | "rising" | "falling") {
+            return Err(format!(
+                "invalid edge kind '{}' (expected 'any', 'rising', or 'falling')",
+                params.kind
+            ));
+        }
+
+        self.ensure_loaded(&[params.signal_id])?;
+
+        let wf = self
+            .waveform
+            .as_ref()
+            .ok_or_else(|| "no waveform open".to_string())?;
+        let tt = wf.time_table();
+        let sref = *self
+            .id_to_ref
+            .get(&params.signal_id)
+            .ok_or_else(|| format!("unknown signal id {}", params.signal_id))?;
+        let sig = wf
+            .get_signal(sref)
+            .ok_or_else(|| format!("signal id {} not loaded", params.signal_id))?;
+
+        let indices = sig.time_indices();
+        if indices.is_empty() {
+            return Ok(EdgeResult {
+                found: false,
+                time: None,
+                value: None,
+            });
+        }
+        let data = sig.data();
+
+        match params.direction.as_str() {
+            "next" => {
+                let mut pos = indices.partition_point(|&ti| {
+                    tt.get(ti as usize).copied().unwrap_or(0) <= params.time
+                });
+                while pos < indices.len() {
+                    let ti = indices[pos];
+                    // Advance to final settled delta-cycle entry for this timestamp
+                    let mut end_pos = pos;
+                    while end_pos + 1 < indices.len() && indices[end_pos + 1] == ti {
+                        end_pos += 1;
+                    }
+                    let t = tt.get(ti as usize).copied().unwrap_or(0);
+                    let cur = format_signal_value(&data.get_value_at(end_pos));
+                    let prev = if pos > 0 {
+                        Some(format_signal_value(&data.get_value_at(pos - 1)))
+                    } else {
+                        None
+                    };
+                    if matches_edge(prev.as_deref(), &cur, &params.kind) {
+                        return Ok(EdgeResult {
+                            found: true,
+                            time: Some(t),
+                            value: Some(cur),
+                        });
+                    }
+                    pos = end_pos + 1;
+                }
+            }
+            "prev" => {
+                let mut pos = indices.partition_point(|&ti| {
+                    tt.get(ti as usize).copied().unwrap_or(0) < params.time
+                });
+                while pos > 0 {
+                    let end_pos = pos - 1;
+                    let ti = indices[end_pos];
+                    // Walk back to first delta-cycle entry for this timestamp
+                    let mut start_pos = end_pos;
+                    while start_pos > 0 && indices[start_pos - 1] == ti {
+                        start_pos -= 1;
+                    }
+                    let t = tt.get(ti as usize).copied().unwrap_or(0);
+                    let cur = format_signal_value(&data.get_value_at(end_pos));
+                    let prev = if start_pos > 0 {
+                        Some(format_signal_value(&data.get_value_at(start_pos - 1)))
+                    } else {
+                        None
+                    };
+                    if matches_edge(prev.as_deref(), &cur, &params.kind) {
+                        return Ok(EdgeResult {
+                            found: true,
+                            time: Some(t),
+                            value: Some(cur),
+                        });
+                    }
+                    pos = start_pos;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid direction '{other}' (expected 'next' or 'prev')"
+                ));
+            }
+        }
+
+        Ok(EdgeResult {
+            found: false,
+            time: None,
+            value: None,
+        })
+    }
+
+    /// Computes exact Δt, human-formatted time & frequency, and optional reference clock cycle count.
+    /// Uses zero-allocation `BitVecRef::get_bit(0)` inspection so 100k+ clock cycles count in <1ms.
+    pub fn measure(&mut self, params: MeasureParams) -> Result<MeasureResult, String> {
+        let t_lo = params.t_a.min(params.t_b);
+        let t_hi = params.t_a.max(params.t_b);
+        let delta_t = t_hi - t_lo;
+
+        let (delta_str, freq_str) = format_duration_and_freq(delta_t, self.timescale);
+
+        let clock_cycles = if let Some(clk_id) = params.clock_id {
+            self.ensure_loaded(&[clk_id])?;
+            let wf = self
+                .waveform
+                .as_ref()
+                .ok_or_else(|| "no waveform open".to_string())?;
+            let tt = wf.time_table();
+            let sref = *self
+                .id_to_ref
+                .get(&clk_id)
+                .ok_or_else(|| format!("unknown clock signal id {clk_id}"))?;
+            let sig = wf
+                .get_signal(sref)
+                .ok_or_else(|| format!("clock signal id {clk_id} not loaded"))?;
+
+            let indices = sig.time_indices();
+            let lo = indices.partition_point(|&ti| {
+                tt.get(ti as usize).copied().unwrap_or(0) <= t_lo
+            });
+            let hi = indices.partition_point(|&ti| {
+                tt.get(ti as usize).copied().unwrap_or(0) <= t_hi
+            });
+
+            let data = sig.data();
+            let mut rising = 0u64;
+            let mut prev_one = if lo > 0 {
+                is_scalar_bit_one_ref(&data.get_value_at(lo - 1))
+            } else {
+                false
+            };
+            for pos in lo..hi {
+                let cur_one = is_scalar_bit_one_ref(&data.get_value_at(pos));
+                if cur_one && !prev_one {
+                    rising += 1;
+                }
+                prev_one = cur_one;
+            }
+            Some(rising)
+        } else {
+            None
+        };
+
+        Ok(MeasureResult {
+            t_a: params.t_a,
+            t_b: params.t_b,
+            delta_t,
+            delta_str,
+            freq_str,
+            clock_cycles,
+        })
+    }
+}
+
+/// O(1), zero-allocation scalar 1-bit high check for high-frequency clock cycle counting.
+#[inline]
+fn is_scalar_bit_one_ref(val: &SignalValueRef<'_>) -> bool {
+    match val {
+        SignalValueRef::BitVec(bv) => bv.width() == 1 && bv.get_bit(0).as_ascii() == '1',
+        _ => false,
+    }
+}
+
+fn format_timescale(ts: Timescale) -> String {
+    let unit = match ts.unit {
+        TimescaleUnit::ZeptoSeconds => "zs",
+        TimescaleUnit::AttoSeconds => "as",
+        TimescaleUnit::FemtoSeconds => "fs",
+        TimescaleUnit::PicoSeconds => "ps",
+        TimescaleUnit::NanoSeconds => "ns",
+        TimescaleUnit::MicroSeconds => "us",
+        TimescaleUnit::MilliSeconds => "ms",
+        TimescaleUnit::Seconds => "s",
+        TimescaleUnit::Unknown => "ticks",
+    };
+    format!("{}{unit}", ts.factor)
+}
+
+fn timescale_seconds_per_tick(ts: Timescale) -> Option<f64> {
+    let base = match ts.unit {
+        TimescaleUnit::ZeptoSeconds => 1e-21,
+        TimescaleUnit::AttoSeconds => 1e-18,
+        TimescaleUnit::FemtoSeconds => 1e-15,
+        TimescaleUnit::PicoSeconds => 1e-12,
+        TimescaleUnit::NanoSeconds => 1e-9,
+        TimescaleUnit::MicroSeconds => 1e-6,
+        TimescaleUnit::MilliSeconds => 1e-3,
+        TimescaleUnit::Seconds => 1.0,
+        TimescaleUnit::Unknown => return None,
+    };
+    Some(base * (ts.factor as f64))
+}
+
+fn format_duration_and_freq(delta_t: u64, ts: Option<Timescale>) -> (String, Option<String>) {
+    let Some(secs_per_tick) = ts.and_then(timescale_seconds_per_tick) else {
+        return (format!("{delta_t} ticks"), None);
+    };
+    let secs = (delta_t as f64) * secs_per_tick;
+    let delta_str = if delta_t == 0 {
+        "0".to_string()
+    } else if secs < 1e-12 {
+        format!("{:.2} fs", secs * 1e15)
+    } else if secs < 1e-9 {
+        format!("{:.2} ps", secs * 1e12)
+    } else if secs < 1e-6 {
+        format!("{:.2} ns", secs * 1e9)
+    } else if secs < 1e-3 {
+        format!("{:.2} us", secs * 1e6)
+    } else if secs < 1.0 {
+        format!("{:.2} ms", secs * 1e3)
+    } else {
+        format!("{secs:.3} s")
+    };
+
+    let freq_str = if secs > 0.0 && secs.is_finite() {
+        let hz = 1.0 / secs;
+        let s = if hz >= 1e9 {
+            format!("{:.2} GHz", hz / 1e9)
+        } else if hz >= 1e6 {
+            format!("{:.2} MHz", hz / 1e6)
+        } else if hz >= 1e3 {
+            format!("{:.2} kHz", hz / 1e3)
+        } else {
+            format!("{hz:.2} Hz")
+        };
+        Some(s)
+    } else {
+        None
+    };
+
+    (delta_str, freq_str)
+}
+
+fn collect_hierarchy(
+    hier: &Hierarchy,
+    signals: &mut Vec<SignalInfo>,
+    id_to_ref: &mut HashMap<u32, SignalRef>,
+    id_to_info: &mut HashMap<u32, SignalInfo>,
+) {
+    let mut next_id = 1u32;
+    for scope_ref in hier.scopes() {
+        walk_scope(
+            hier,
+            scope_ref,
+            "",
+            &mut next_id,
+            signals,
+            id_to_ref,
+            id_to_info,
+        );
+    }
+}
+
+fn walk_scope(
+    hier: &Hierarchy,
+    scope_ref: ScopeRef,
+    prefix: &str,
+    next_id: &mut u32,
+    signals: &mut Vec<SignalInfo>,
+    id_to_ref: &mut HashMap<u32, SignalRef>,
+    id_to_info: &mut HashMap<u32, SignalInfo>,
+) {
+    let scope = &hier[scope_ref];
+    let scope_name = scope.name(hier);
+    let full_prefix = if prefix.is_empty() {
+        scope_name.to_string()
+    } else if scope_name.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}.{scope_name}")
+    };
+
+    for var_ref in scope.vars(hier) {
+        let var = &hier[var_ref];
+        let base_name = var.name(hier);
+        let width = var.length(hier).unwrap_or(1);
+        let name = match var.index() {
+            Some(idx) if idx.msb() == idx.lsb() => format!("{base_name}[{}]", idx.lsb()),
+            _ => base_name.to_string(),
+        };
+        let full_name = if full_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{full_prefix}.{name}")
+        };
+        let var_type = format!("{:?}", var.var_type());
+        let id = *next_id;
+        *next_id = next_id.saturating_add(1);
+
+        let info = SignalInfo {
+            id,
+            full_name,
+            name,
+            width,
+            var_type,
+        };
+        id_to_ref.insert(id, var.signal_ref());
+        id_to_info.insert(id, info.clone());
+        signals.push(info);
+    }
+
+    for child in scope.scopes(hier) {
+        walk_scope(
+            hier,
+            child,
+            &full_prefix,
+            next_id,
+            signals,
+            id_to_ref,
+            id_to_info,
+        );
+    }
+}
+
+fn time_to_idx(tt: &[u64], time: u64) -> TimeTableIdx {
+    if tt.is_empty() {
+        return 0;
+    }
+    match tt.binary_search(&time) {
+        Ok(i) => i as TimeTableIdx,
+        Err(0) => 0,
+        Err(i) => (i - 1) as TimeTableIdx,
+    }
+}
+
+/// Returns the settled (final delta-cycle) value of `sig` at or before `idx`.
+fn sample_signal(sig: &wellen::Signal, idx: TimeTableIdx) -> String {
+    match sig.get_offset(idx) {
+        Some(offset) => {
+            let last_elem = offset.elements.saturating_sub(1);
+            format_signal_value(&sig.get_value_at(&offset, last_elem))
+        }
+        None => "x".to_string(),
+    }
+}
+
+fn format_signal_value(val: &SignalValueRef<'_>) -> String {
+    val.to_string()
+}
+
+fn matches_edge(prev: Option<&str>, cur: &str, kind: &str) -> bool {
+    match kind {
+        "any" => prev.map(|p| p != cur).unwrap_or(true),
+        "rising" => cur == "1" && prev.map(|p| p != "1").unwrap_or(true),
+        "falling" => cur == "0" && prev.map(|p| p != "0").unwrap_or(true),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::translator::ValueKind;
+    use std::io::Write;
+    use std::time::Instant;
+
+    #[test]
+    fn opens_verilator_uart_fst_and_queries_edges() {
+        let fst_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_tx.fst"
+        );
+        if !std::path::Path::new(fst_path).exists() {
+            return;
+        }
+
+        let mut engine = WaveformEngine::new();
+        let meta = engine.open(fst_path).expect("open uart_tx.fst");
+        assert!(meta.time_max > 0);
+        assert!(meta.num_signals >= 5);
+
+        let hier = engine.hierarchy().expect("hierarchy");
+        let tx_out = hier
+            .signals
+            .iter()
+            .find(|s| s.name == "tx_out")
+            .expect("tx_out signal present");
+
+        let falling = engine
+            .edge(EdgeParams {
+                signal_id: tx_out.id,
+                time: 0,
+                direction: "next".into(),
+                kind: "falling".into(),
+            })
+            .expect("find start bit falling edge");
+        assert!(falling.found);
+        assert_eq!(falling.value.as_deref(), Some("0"));
+
+        let win = engine
+            .query_window(QueryWindowParams {
+                signal_ids: vec![tx_out.id],
+                t_start: meta.time_min,
+                t_end: meta.time_max,
+                width: 40,
+                formats: HashMap::new(),
+            })
+            .expect("query window");
+        assert_eq!(win.tracks.len(), 1);
+        assert_eq!(win.tracks[0].cells.len(), 40);
+    }
+
+    #[test]
+    fn cross_simulator_parity_verilator_fst_vs_iverilog_vcd() {
+        let fst_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_tx.fst"
+        );
+        let vcd_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_tx_iverilog.vcd"
+        );
+        if !Path::new(fst_path).exists() || !Path::new(vcd_path).exists() {
+            return;
+        }
+
+        let count_tx_edges = |path: &str| -> usize {
+            let mut eng = WaveformEngine::new();
+            eng.open(path).expect("open");
+            let hier = eng.hierarchy().expect("hier");
+            let tx_id = hier
+                .signals
+                .iter()
+                .find(|s| s.name == "tx_out")
+                .expect("tx_out")
+                .id;
+            let mut t = 0u64;
+            let mut count = 0usize;
+            loop {
+                let res = eng
+                    .edge(EdgeParams {
+                        signal_id: tx_id,
+                        time: t,
+                        direction: "next".into(),
+                        kind: "any".into(),
+                    })
+                    .expect("edge");
+                if !res.found {
+                    break;
+                }
+                count += 1;
+                t = res.time.unwrap();
+            }
+            count
+        };
+
+        let fst_edges = count_tx_edges(fst_path);
+        let vcd_edges = count_tx_edges(vcd_path);
+        assert!(fst_edges >= 10, "expected UART waveform activity");
+        assert_eq!(
+            fst_edges, vcd_edges,
+            "Verilator FST and Icarus VCD must have identical tx_out edge counts"
+        );
+    }
+
+    #[test]
+    fn mapping_translator_and_clock_cycle_measurement() {
+        let fst_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_tx.fst"
+        );
+        let map_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/uart_tx/uart_state.map"
+        );
+        if !Path::new(fst_path).exists() {
+            return;
+        }
+
+        let mut engine = WaveformEngine::new();
+        let meta = engine.open(fst_path).expect("open");
+        let loaded = engine.load_mappings(map_path).expect("load uart_state.map");
+        assert!(loaded.loaded.contains(&"UART_STATE".to_string()));
+
+        let hier = engine.hierarchy().expect("hier");
+        let clk_id = hier.signals.iter().find(|s| s.name == "clk").unwrap().id;
+        let state_id = hier.signals.iter().find(|s| s.name == "state").unwrap().id;
+
+        let mut formats = HashMap::new();
+        formats.insert(state_id.to_string(), "UART_STATE".to_string());
+
+        let v0 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![state_id],
+                time: 0,
+                formats,
+            })
+            .expect("value_at");
+        assert_eq!(v0.values[0].display, "ST_IDLE");
+
+        let meas = engine
+            .measure(MeasureParams {
+                t_a: 0,
+                t_b: meta.time_max,
+                clock_id: Some(clk_id),
+            })
+            .expect("measure");
+        assert_eq!(meas.delta_t, meta.time_max);
+        assert!(
+            meas.clock_cycles.unwrap_or(0) >= 90,
+            "expected ~96 clock cycles in 192 half-cycle sim, got {:?}",
+            meas.clock_cycles
+        );
+    }
+
+    #[test]
+    fn handles_vcd_edge_cases_4state_wide_bus_gl_id_real_and_glitch() {
+        let vcd_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/edge_cases/edge_cases.vcd"
+        );
+        let mut engine = WaveformEngine::new();
+        let meta = engine.open(vcd_path).expect("open edge_cases.vcd");
+        assert_eq!(meta.time_max, 30);
+
+        let hier = engine.hierarchy().expect("hierarchy");
+        let by_name = |n: &str| {
+            hier.signals
+                .iter()
+                .find(|s| s.name == n)
+                .unwrap_or_else(|| panic!("missing signal {n}"))
+                .id
+        };
+
+        let bus8 = by_name("bus8");
+        let wide128 = by_name("wide128");
+        let gl_net = by_name(r"\gl_net.cell[0]");
+        let pll_freq = by_name("pll_freq");
+        let glitch = by_name("glitch_sig");
+
+        let v0 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![bus8, gl_net, pll_freq],
+                time: 0,
+                formats: HashMap::new(),
+            })
+            .expect("value_at 0");
+        assert_eq!(v0.values[0].bin, "xxxxxxxx");
+        assert_eq!(v0.values[0].kind, ValueKind::Undef);
+        assert_eq!(v0.values[1].bin, "z");
+        assert_eq!(v0.values[1].kind, ValueKind::HighImp);
+        assert_eq!(v0.values[2].bin, "100");
+
+        let v15 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![bus8, wide128, pll_freq],
+                time: 15,
+                formats: HashMap::new(),
+            })
+            .expect("value_at 15");
+        assert_eq!(v15.values[0].hex, "0xA5");
+        assert_eq!(v15.values[1].hex, "0xDEADBEEF00000001CAFEBABE01234567");
+        assert_eq!(v15.values[2].bin, "125.5");
+
+        let v20 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![bus8],
+                time: 20,
+                formats: HashMap::new(),
+            })
+            .expect("value_at 20");
+        assert_eq!(v20.values[0].bin, "1010zzzz");
+        assert_eq!(v20.values[0].hex, "0xAZ");
+        assert_eq!(v20.values[0].kind, ValueKind::HighImp);
+
+        let win = engine
+            .query_window(QueryWindowParams {
+                signal_ids: vec![glitch, pll_freq],
+                t_start: 0,
+                t_end: 30,
+                width: 6,
+                formats: HashMap::new(),
+            })
+            .expect("query glitch + real window");
+        assert!(win.tracks[0].cells[2].transitions >= 3);
+        assert_eq!(win.tracks[1].var_type, "Real");
+
+        let meas = engine
+            .measure(MeasureParams {
+                t_a: 5,
+                t_b: 10,
+                clock_id: None,
+            })
+            .expect("measure 5ns");
+        assert_eq!(meas.delta_t, 5);
+        assert_eq!(meas.delta_str, "5.00 ns");
+        assert_eq!(meas.freq_str.as_deref(), Some("200.00 MHz"));
+    }
+
+    #[test]
+    fn safety_overflow_bounds_and_corrupt_file_recovery() {
+        let vcd_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/edge_cases/edge_cases.vcd"
+        );
+        let mut engine = WaveformEngine::new();
+        engine.open(vcd_path).expect("open valid vcd");
+
+        // Oversized width rejected cleanly (no OOM)
+        assert!(
+            engine
+                .query_window(QueryWindowParams {
+                    signal_ids: vec![1],
+                    t_start: 0,
+                    t_end: 30,
+                    width: MAX_WINDOW_WIDTH + 1,
+                    formats: HashMap::new(),
+                })
+                .is_err()
+        );
+
+        // u64::MAX boundary window does not overflow or panic
+        let boundary = engine
+            .query_window(QueryWindowParams {
+                signal_ids: vec![1],
+                t_start: u64::MAX - 10,
+                t_end: u64::MAX,
+                width: 8,
+                formats: HashMap::new(),
+            })
+            .expect("u64::MAX boundary safe");
+        assert_eq!(boundary.tracks[0].cells.len(), 8);
+
+        // Zero-span single-timestamp window safe
+        let zero_span = engine
+            .query_window(QueryWindowParams {
+                signal_ids: vec![1],
+                t_start: 0,
+                t_end: 0,
+                width: 0,
+                formats: HashMap::new(),
+            })
+            .expect("zero-span safe");
+        assert_eq!(zero_span.tracks[0].cells.len(), 1);
+
+        // Invalid edge kind rejected
+        assert!(
+            engine
+                .edge(EdgeParams {
+                    signal_id: 1,
+                    time: 0,
+                    direction: "next".into(),
+                    kind: "typo_rise".into(),
+                })
+                .is_err()
+        );
+
+        // Unknown signal id returns Err, never panics
+        assert!(
+            engine
+                .value_at(ValueAtParams {
+                    signal_ids: vec![99_999],
+                    time: 0,
+                    formats: HashMap::new(),
+                })
+                .is_err()
+        );
+
+        // Opening a corrupt/missing file returns Err and preserves previously open waveform
+        assert!(engine.open("/nonexistent/corrupt.fst").is_err());
+        let still_ok = engine.hierarchy().expect("previous session preserved");
+        assert_eq!(still_ok.signals.len(), 7);
+    }
+
+    #[test]
+    fn synthetic_100k_cycle_stress_perf_and_accuracy() {
+        // Generate a synthetic 100,000-cycle (200,000-timestep) VCD in scratch dir
+        // simulating a quant FPGA order-book pipeline: fast clock, valid strobe, 64-bit seq, 128-bit payload.
+        let tmp_dir = std::env::temp_dir();
+        let stress_path = tmp_dir.join("vimwave_stress_100k.vcd");
+        {
+            let f = std::fs::File::create(&stress_path).expect("create stress vcd");
+            let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
+            writeln!(
+                w,
+                "$timescale 1ns $end\n\
+                 $scope module orderbook_pipe $end\n\
+                 $var wire 1 ! clk $end\n\
+                 $var wire 1 \" valid $end\n\
+                 $var reg 64 # seq [63:0] $end\n\
+                 $var reg 128 $ payload [127:0] $end\n\
+                 $upscope $end\n\
+                 $enddefinitions $end\n\
+                 #0\n\
+                 $dumpvars\n\
+                 0!\n0\"\nb0 #\nb0 $\n\
+                 $end"
+            )
+            .unwrap();
+            let cycles: u64 = 100_000;
+            for c in 0..cycles {
+                let t_rise = c * 2 + 1;
+                let t_fall = c * 2 + 2;
+                writeln!(w, "#{t_rise}\n1!").unwrap();
+                if c % 10 == 0 {
+                    writeln!(w, "1\"\nb{c:b} #").unwrap();
+                } else if c % 10 == 1 {
+                    writeln!(w, "0\"").unwrap();
+                }
+                if c % 1000 == 0 {
+                    let hi = c.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    writeln!(w, "b{hi:064b}{c:064b} $").unwrap();
+                }
+                writeln!(w, "#{t_fall}\n0!").unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        let mut engine = WaveformEngine::new();
+        let t0 = Instant::now();
+        let meta = engine
+            .open(stress_path.to_str().unwrap())
+            .expect("open 100k-cycle stress VCD");
+        let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(meta.time_max, 200_000);
+
+        let hier = engine.hierarchy().unwrap();
+        let clk_id = hier.signals.iter().find(|s| s.name == "clk").unwrap().id;
+        let all_ids: Vec<u32> = hier.signals.iter().map(|s| s.id).collect();
+
+        // Warm lazy load + measure steady-state LOD redraw
+        let _ = engine
+            .query_window(QueryWindowParams {
+                signal_ids: all_ids.clone(),
+                t_start: 0,
+                t_end: meta.time_max,
+                width: 120,
+                formats: HashMap::new(),
+            })
+            .unwrap();
+
+        let t1 = Instant::now();
+        let win = engine
+            .query_window(QueryWindowParams {
+                signal_ids: all_ids.clone(),
+                t_start: 0,
+                t_end: meta.time_max,
+                width: 120,
+                formats: HashMap::new(),
+            })
+            .unwrap();
+        let redraw_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(win.tracks.len(), 4);
+        assert_eq!(win.tracks[0].cells.len(), 120);
+        // Every coarse column on a 100k-cycle clock must report high transition density
+        assert!(win.tracks[0].cells[60].transitions > 1000);
+
+        // Zero-alloc clock cycle measurement over all 100,000 cycles
+        let t2 = Instant::now();
+        let meas = engine
+            .measure(MeasureParams {
+                t_a: 0,
+                t_b: meta.time_max,
+                clock_id: Some(clk_id),
+            })
+            .unwrap();
+        let measure_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(meas.clock_cycles, Some(100_000));
+        assert_eq!(meas.delta_str, "200.00 us");
+
+        // Edge jump from midpoint
+        let t3 = Instant::now();
+        let edge = engine
+            .edge(EdgeParams {
+                signal_id: clk_id,
+                time: 100_000,
+                direction: "next".into(),
+                kind: "rising".into(),
+            })
+            .unwrap();
+        let edge_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(edge.time, Some(100_001));
+
+        eprintln!(
+            "[stress 100k cycles] open={open_ms:.2}ms redraw(4x120)={redraw_ms:.3}ms measure(100k clk)={measure_ms:.3}ms edge={edge_ms:.3}ms"
+        );
+
+        let _ = std::fs::remove_file(&stress_path);
+    }
+
+    #[test]
+    fn settled_delta_cycle_semantics() {
+        let tmp_dir = std::env::temp_dir();
+        let delta_path = tmp_dir.join("vimwave_delta_cycles.vcd");
+        // Signal `sig` has multiple assignments at the exact same timestamp (#0: x -> 0; #10: x -> 1)
+        std::fs::write(
+            &delta_path,
+            "$timescale 1ns $end\n\
+             $scope module top $end\n\
+             $var wire 1 ! sig $end\n\
+             $upscope $end\n\
+             $enddefinitions $end\n\
+             #0\nx!\n0!\n\
+             #10\nx!\n1!\n\
+             #20\n0!\n",
+        )
+        .expect("write delta vcd");
+
+        let mut engine = WaveformEngine::new();
+        engine
+            .open(delta_path.to_str().unwrap())
+            .expect("open delta vcd");
+
+        // value_at(0) must return settled '0', NOT unsettled first delta 'x'
+        let v0 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![1],
+                time: 0,
+                formats: HashMap::new(),
+            })
+            .unwrap();
+        assert_eq!(v0.values[0].bin, "0");
+
+        // value_at(10) must return settled '1'
+        let v10 = engine
+            .value_at(ValueAtParams {
+                signal_ids: vec![1],
+                time: 10,
+                formats: HashMap::new(),
+            })
+            .unwrap();
+        assert_eq!(v10.values[0].bin, "1");
+
+        // edge(next rising from t=0) must land cleanly on t=10 with settled value '1'
+        let e = engine
+            .edge(EdgeParams {
+                signal_id: 1,
+                time: 0,
+                direction: "next".into(),
+                kind: "rising".into(),
+            })
+            .unwrap();
+        assert!(e.found);
+        assert_eq!(e.time, Some(10));
+        assert_eq!(e.value.as_deref(), Some("1"));
+
+        let _ = std::fs::remove_file(&delta_path);
+    }
+}

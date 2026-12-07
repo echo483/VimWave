@@ -1,0 +1,7 @@
+# Surfer-compatible mapping file for uart_tx.state
+Name = UART_STATE
+Bits = 2
+0b00 ST_IDLE
+0b01[event] ST_START
+0b10 ST_DATA
+0b11 ST_STOP

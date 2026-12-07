@@ -1,0 +1,59 @@
+$date
+    Dec 06, 2026
+$end
+$version
+    vimwave edge-case validation fixture (4-state, wide bus, escaped GL id, real, glitch)
+$end
+$timescale
+    1ns
+$end
+$scope module top $end
+  $var wire 1 ! clk $end
+  $var wire 1 " rst_n $end
+  $var reg 8 # bus8 [7:0] $end
+  $var wire 128 $ wide128 [127:0] $end
+  $var wire 1 % \gl_net.cell[0] $end
+  $var real 64 & pll_freq $end
+  $var wire 1 ' glitch_sig $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+0"
+bxxxxxxxx #
+bx $
+z%
+r100.0 &
+0'
+$end
+#5
+1!
+#10
+0!
+1"
+b00000000 #
+b0 $
+0%
+#11
+1'
+#12
+0'
+#13
+1'
+#15
+1!
+b10100101 #
+b11011110101011011011111011101111000000000000000000000000000000011100101011111110101110101011111000000001001000110100010101100111 $
+1%
+r125.5 &
+#20
+0!
+b1010zzzz #
+z%
+#25
+1!
+b01011010 #
+0%
+#30
+0!

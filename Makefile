@@ -1,0 +1,22 @@
+.PHONY: build test test-rust test-rpc test-ui fixtures clean
+
+build:
+	cargo build --release
+
+fixtures:
+	$(MAKE) -C fixtures/uart_tx all
+
+test-rust:
+	cargo test --release -- --nocapture
+
+test-rpc: build
+	python3 tests/test_daemon_rpc.py
+
+test-ui: build fixtures
+	nvim --headless --clean -u NONE --cmd "set rtp+=$(CURDIR)" -l tests/run_ui_tests.lua
+
+test: fixtures test-rust test-rpc test-ui
+
+clean:
+	cargo clean
+	$(MAKE) -C fixtures/uart_tx clean
