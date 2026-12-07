@@ -51,8 +51,37 @@ M.defaults = {
     cycle_radix = "r",
     add_signal = "a",
     remove_signal = "d",
+    goto_definition = "gd",
+    toggle_rtl = "s",
     reload = "R",
     close = "q",
+  },
+  -- Live RTL <-> Waveform source linking options (zero hard dependencies).
+  rtl = {
+    -- Enable live inline extmark annotations on linked .sv/.v buffers.
+    live_extmarks = true,
+    -- Debounce interval (ms) for scrubbing/scroll updates (0 = immediate).
+    debounce_ms = 30,
+    -- Max signal annotations appended per source line.
+    max_signals_per_line = 4,
+    -- "viewport" (visible lines referencing scope signals) | "declarations" (declaration lines only)
+    annotate_mode = "viewport",
+    -- Highlight signals that transitioned at the current waveform timestamp T.
+    highlight_changes = true,
+    -- Extmark virtual text position: "eol" | "right_align"
+    virt_text_pos = "eol",
+    -- Prefix rendered before inline RTL annotations.
+    prefix = "  // ",
+    -- Filetypes treated as RTL source buffers (also matches .sv/.v/.svh/.vh extensions).
+    filetypes = { "systemverilog", "verilog", "verilog_systemverilog" },
+    -- Auto-attach buffer-local RTL keymaps on linked RTL buffers (set false to disable all).
+    attach_keymaps = true,
+    -- Buffer-local normal-mode keymaps on RTL buffers (set any action to `false` to disable).
+    keymaps = {
+      watch = "<leader>wa",
+      inspect = "<leader>wi",
+      scope = "<leader>ws",
+    },
   },
 }
 

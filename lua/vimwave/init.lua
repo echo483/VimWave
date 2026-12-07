@@ -1,6 +1,7 @@
 local config = require("vimwave.config")
 local rpc = require("vimwave.rpc")
 local ui = require("vimwave.ui")
+local rtl = require("vimwave.rtl")
 
 local M = {}
 
@@ -17,7 +18,19 @@ M.reload = ui.reload
 M.goto_time = ui.goto_time
 M.load_mappings = ui.load_mappings
 M.watch_signal = ui.watch_signal
+M.select_signal = ui.select_signal
 M.set_format = ui.set_format
 M.get_session = ui.get_session
+
+-- M2a: Live RTL <-> Waveform source linking API
+M.watch_under_cursor = rtl.watch_under_cursor
+M.inspect_under_cursor = rtl.inspect_under_cursor
+M.set_scope = rtl.set_scope
+M.resolve_scope = rtl.resolve_scope
+M.annotate = rtl.annotate
+M.toggle_annotations = rtl.toggle_annotations
+M.clear_annotations = rtl.clear
+M.goto_definition = rtl.goto_definition
+M.get_rtl_stats = rtl.get_stats
 
 return M

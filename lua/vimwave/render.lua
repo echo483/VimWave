@@ -18,6 +18,9 @@ function M.setup_highlights()
   hl(0, "VimwaveGlitch", { fg = "#c678dd", bold = true, default = true })
   hl(0, "VimwaveCursor", { bg = "#3e4452", fg = "#ffffff", bold = true, default = true })
   hl(0, "VimwaveMarker", { bg = "#2c3e50", fg = "#61afef", bold = true, default = true })
+  hl(0, "VimwaveRtlPrefix", { link = "Comment", default = true })
+  hl(0, "VimwaveRtlName", { link = "Comment", default = true })
+  hl(0, "VimwaveRtlChanged", { fg = "#61afef", bold = true, default = true })
 end
 
 local KIND_HL = {
@@ -242,7 +245,7 @@ function M.draw(buf, view)
   table.insert(highlights, { 0, 0, #hdr1, "VimwaveHeader" })
 
   -- Header line 2: keymap bar
-  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge W/B:rise e/E:fall m:mark c:clk r:radix a/d:sig J/K:move R:reload q:quit"
+  local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge W/B:rise e/E:fall m:mark c:clk r:radix a/d:sig gd:rtl s:ext R:reload q:quit"
   table.insert(lines, hdr2)
   table.insert(highlights, { 1, 0, #hdr2, "Comment" })
 

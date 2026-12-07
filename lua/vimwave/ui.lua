@@ -1,6 +1,7 @@
 local config = require("vimwave.config")
 local rpc = require("vimwave.rpc")
 local render = require("vimwave.render")
+local rtl = require("vimwave.rtl")
 
 local M = {}
 
@@ -128,6 +129,8 @@ function M.refresh()
     val_width = val_w,
     wave_cols = wave_cols,
   })
+
+  rtl.on_session_refresh(session)
 end
 
 function M.goto_time(t)
@@ -449,6 +452,7 @@ function M.reload()
   if session.marker_t ~= nil then
     session.marker_t = clamp(session.marker_t, meta.time_min, meta.time_max)
   end
+  rtl.on_session_open(session)
   M.refresh()
   return true
 end
@@ -521,6 +525,8 @@ local function set_keymaps(buf)
   map("cycle_radix", M.cycle_radix, "Cycle signal radix/translator")
   map("add_signal", M.add_signal, "Add signal")
   map("remove_signal", M.remove_signal, "Remove signal")
+  map("goto_definition", function() rtl.goto_definition() end, "Jump to RTL signal declaration")
+  map("toggle_rtl", function() rtl.toggle_annotations() end, "Toggle live RTL annotations")
   map("reload", M.reload, "Reload waveform from disk")
   map("close", M.close, "Close vimwave")
 end
@@ -609,11 +615,13 @@ function M.open(path)
     last_wave_cols = nil,
   }
 
+  rtl.on_session_open(session)
   M.refresh()
   return true
 end
 
 function M.close()
+  rtl.on_session_close()
   if session and vim.api.nvim_win_is_valid(session.win) then
     vim.api.nvim_win_close(session.win, true)
   end

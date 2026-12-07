@@ -42,3 +42,57 @@ end, {
   complete = "file",
   desc = "Load a Surfer-compatible mapping file or directory",
 })
+
+vim.api.nvim_create_user_command("VimwaveWatch", function()
+  require("vimwave").watch_under_cursor()
+end, {
+  desc = "Add the RTL signal under cursor to the waveform pane",
+})
+
+vim.api.nvim_create_user_command("VimwaveInspect", function()
+  require("vimwave").inspect_under_cursor()
+end, {
+  desc = "Show a floating inspection card for the RTL signal under cursor at T",
+})
+
+vim.api.nvim_create_user_command("VimwaveScope", function(opts)
+  local arg = (opts.args and opts.args ~= "") and opts.args or nil
+  require("vimwave").set_scope(arg)
+end, {
+  nargs = "?",
+  complete = function(arg_lead)
+    local ui = require("vimwave.ui")
+    local rtl = require("vimwave.rtl")
+    local session = ui.get_session()
+    if not session then
+      return {}
+    end
+    local sidx = rtl.build_scope_index(session)
+    local out = {}
+    for _, sc in ipairs((sidx and sidx.scopes) or {}) do
+      if arg_lead == "" or sc:find(arg_lead, 1, true) then
+        table.insert(out, sc)
+      end
+    end
+    return out
+  end,
+  desc = "Bind or switch the active waveform scope for the current RTL buffer",
+})
+
+vim.api.nvim_create_user_command("VimwaveAnnotate", function()
+  require("vimwave").annotate()
+end, {
+  desc = "Refresh live RTL inline extmark annotations at waveform cursor T",
+})
+
+vim.api.nvim_create_user_command("VimwaveAnnotateToggle", function()
+  require("vimwave").toggle_annotations()
+end, {
+  desc = "Toggle live RTL inline extmark annotations on or off",
+})
+
+vim.api.nvim_create_user_command("VimwaveAnnotateClear", function()
+  require("vimwave").clear_annotations()
+end, {
+  desc = "Clear all vimwave RTL inline extmark annotations",
+})
