@@ -4,6 +4,7 @@
 local root = vim.fn.getcwd()
 local vimwave = require("vimwave")
 local ui = require("vimwave.ui")
+local rtl = require("vimwave.rtl")
 local rpc = require("vimwave.rpc")
 
 local passed = 0
@@ -264,6 +265,270 @@ check(not ui.open("/nonexistent/does_not_exist.fst"), "opening missing file must
 check(ui.get_session() ~= nil and ui.get_session().by_name["dut.data"] ~= nil,
   "failed open must preserve active UI session")
 
+-- ============================================================================
+-- 7. M2a: Live RTL <-> Waveform Source Linking, Scope Inference, Extmarks,
+--    Bidirectional Navigation, Multi-Instance Switching & Observability
+-- ============================================================================
+vimwave.setup({
+  label_width = 20,
+  val_width = 14,
+  rtl = {
+    live_extmarks = true,
+    debounce_ms = 0, -- immediate mode for deterministic extmark assertions
+    max_signals_per_line = 4,
+    annotate_mode = "viewport",
+    highlight_changes = true,
+  },
+})
+
+-- Helper: collect extmarks in `vimwave_rtl` namespace as map [1-based lnum] -> { text, chunks }
+local function get_rtl_extmarks(buf)
+  local ns = rtl.get_stats().namespace
+  local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  local by_line = {}
+  for _, m in ipairs(marks) do
+    local lnum = m[2] + 1
+    local details = m[4] or {}
+    local vt = details.virt_text or {}
+    local parts = {}
+    for _, chunk in ipairs(vt) do
+      table.insert(parts, chunk[1])
+    end
+    by_line[lnum] = { text = table.concat(parts), chunks = vt }
+  end
+  return by_line, #marks
+end
+
+-- Close Section 6 session and open fixtures/uart_tx/uart_tx.sv in a clean editor window
+vim.o.lines = 60
+vim.o.columns = 120
+ui.close()
+vim.cmd("edit " .. vim.fn.fnameescape(root .. "/fixtures/uart_tx/uart_tx.sv"))
+local sv_buf = vim.api.nvim_get_current_buf()
+local sv_win = vim.api.nvim_get_current_win()
+local sv_orig_lines = vim.api.nvim_buf_line_count(sv_buf)
+check(rtl.is_rtl_buffer(sv_buf), "uart_tx.sv must be recognized as an RTL buffer")
+
+-- 7a. Cross-simulator auto scope inference: Verilator FST -> TOP.uart_tx
+check(ui.open(root .. "/fixtures/uart_tx/uart_tx.fst"), "open uart_tx.fst alongside uart_tx.sv")
+local fst_scope, fst_how = rtl.resolve_scope(sv_buf)
+check(fst_scope == "TOP.uart_tx" and fst_how == "inferred",
+  string.format("Verilator FST must auto-infer TOP.uart_tx (got %s via %s)", tostring(fst_scope), tostring(fst_how)))
+
+-- 7b. Cross-simulator auto scope inference: Icarus VCD -> tb_uart_tx.dut (leaf != module name!)
+check(ui.open(root .. "/fixtures/uart_tx/uart_tx_iverilog.vcd"), "open uart_tx_iverilog.vcd alongside uart_tx.sv")
+local iv_scope, iv_how = rtl.resolve_scope(sv_buf)
+check(iv_scope == "tb_uart_tx.dut" and iv_how == "inferred",
+  string.format("Icarus VCD must auto-infer tb_uart_tx.dut (got %s via %s)", tostring(iv_scope), tostring(iv_how)))
+
+-- 7c. Switch back to Verilator FST, apply Surfer .map, scrub to ST_DATA transition, inspect extmarks
+check(ui.open(root .. "/fixtures/uart_tx/uart_tx.fst"), "re-open uart_tx.fst")
+check(ui.load_mappings(root .. "/fixtures/uart_tx/uart_state.map"), "load uart_state.map for RTL extmarks")
+check(ui.set_format("TOP.uart_tx.state", "UART_STATE"), "set UART_STATE translator on TOP.uart_tx.state")
+
+-- Find the exact timestamp where `state` transitions to ST_DATA ("10")
+local state_id = ui.get_session().by_name["TOP.uart_tx.state"].id
+local t_st_data = nil
+local probe_t = 0
+for _ = 1, 20 do
+  local _, eres = rpc.request_sync("wave/edge", {
+    signal_id = state_id,
+    time = probe_t,
+    direction = "next",
+    kind = "any",
+  })
+  if not eres or not eres.found then break end
+  probe_t = eres.time
+  if eres.value == "10" then
+    t_st_data = probe_t
+    break
+  end
+end
+check(t_st_data ~= nil, "must find exact timestamp where state transitions to ST_DATA (10)")
+
+rtl.reset_stats()
+ui.goto_time(t_st_data)
+local marks_top, total_top = get_rtl_extmarks(sv_buf)
+check(total_top > 0, "uart_tx.sv must have live vimwave_rtl extmarks after goto_time")
+-- Comments (lines 1-3) must have ZERO extmarks
+check(marks_top[1] == nil and marks_top[2] == nil and marks_top[3] == nil,
+  "comment lines 1-3 must have zero RTL extmarks")
+
+-- Single batched RPC per refresh
+local st_after = rtl.get_stats()
+check(st_after.rpc_calls == 1, "single goto_time must issue exactly 1 batched wave/value_at RPC, got " .. st_after.rpc_calls)
+
+-- Scroll sv_win viewport to line 21 (`state_t state;`) and refresh
+vim.api.nvim_win_call(sv_win, function()
+  vim.api.nvim_win_set_cursor(sv_win, { 21, 0 })
+  vim.cmd("normal! zz")
+end)
+rtl.annotate()
+local marks_by_line = get_rtl_extmarks(sv_buf)
+
+-- Line 21 (`state_t state;`) must display translated `state=ST_DATA` with ValueKind & Changed highlights
+local m21 = marks_by_line[21]
+check(m21 ~= nil and m21.text:find("state=ST_DATA", 1, true) ~= nil,
+  "line 21 must show translated state=ST_DATA, got: " .. tostring(m21 and m21.text))
+local saw_changed_hl = false
+local saw_valuekind_hl = false
+for _, ch in ipairs(m21.chunks) do
+  if ch[1] == "state=" and ch[2] == "VimwaveRtlChanged" then saw_changed_hl = true end
+  if ch[1] == "ST_DATA" and ch[2]:match("^Vimwave") then saw_valuekind_hl = true end
+end
+check(saw_changed_hl, "state= must carry VimwaveRtlChanged at its exact transition timestamp")
+check(saw_valuekind_hl, "ST_DATA must carry a Vimwave* ValueKind highlight group")
+
+-- Scroll to line 53 (`clk_cnt <= clk_cnt + 16'd1;`) and line 84 (`endmodule`) to verify literal & keyword hygiene
+vim.api.nvim_win_call(sv_win, function()
+  vim.api.nvim_win_set_cursor(sv_win, { 53, 0 })
+  vim.cmd("normal! zz")
+end)
+rtl.annotate()
+local marks_mid = get_rtl_extmarks(sv_buf)
+check(marks_mid[53] ~= nil and marks_mid[53].text:find("clk_cnt=", 1, true) ~= nil,
+  "line 53 must annotate clk_cnt=, got: " .. tostring(marks_mid[53] and marks_mid[53].text))
+check(marks_mid[53].text:find("d1=", 1, true) == nil,
+  "numeric literal 16'd1 must not produce bogus d1= extmark: " .. marks_mid[53].text)
+
+vim.api.nvim_win_call(sv_win, function()
+  vim.api.nvim_win_set_cursor(sv_win, { 84, 0 })
+  vim.cmd("normal! zb")
+end)
+rtl.annotate()
+local marks_bot = get_rtl_extmarks(sv_buf)
+check(marks_bot[84] == nil, "endmodule line 84 must have zero RTL extmarks")
+
+-- Never mutate the .sv buffer text
+check(not vim.bo[sv_buf].modified and vim.api.nvim_buf_line_count(sv_buf) == sv_orig_lines,
+  "RTL extmarks must never modify the .sv buffer")
+
+-- 7d. RTL -> Waveform: watch_under_cursor() on shift_reg (line 24) & clk_cnt (line 22)
+vim.api.nvim_set_current_win(sv_win)
+vim.api.nvim_win_set_cursor(sv_win, { 24, 18 }) -- on `shift_reg`
+local watched_sr, werr1 = vimwave.watch_under_cursor()
+check(watched_sr == "TOP.uart_tx.shift_reg" and werr1 == nil,
+  "watch_under_cursor on shift_reg must add TOP.uart_tx.shift_reg, got: " .. tostring(watched_sr))
+vim.api.nvim_win_set_cursor(sv_win, { 22, 18 }) -- on `clk_cnt`
+local watched_cc, werr2 = vimwave.watch_under_cursor()
+check(watched_cc == "TOP.uart_tx.clk_cnt" and werr2 == nil,
+  "watch_under_cursor on clk_cnt must add TOP.uart_tx.clk_cnt, got: " .. tostring(watched_cc))
+
+-- 7e. RTL -> Waveform: inspect_under_cursor() floating hover card on `state` (line 21)
+vim.api.nvim_win_set_cursor(sv_win, { 21, 18 }) -- on `state`
+local card, ierr = vimwave.inspect_under_cursor()
+check(card ~= nil and ierr == nil, "inspect_under_cursor must succeed: " .. tostring(ierr))
+check(card.signal.full_name == "TOP.uart_tx.state", "inspect card signal mismatch")
+check(card.sample.display == "ST_DATA", "inspect card must show translated ST_DATA")
+check(card.sample.udec == "2" and card.sample.sdec == "-2",
+  string.format("inspect card radices mismatch: udec=%s sdec=%s", tostring(card.sample.udec), tostring(card.sample.sdec)))
+check(card.prev_edge and card.prev_edge.found and card.next_edge and card.next_edge.found,
+  "inspect card must report both prev and next edge timestamps")
+if card.win and vim.api.nvim_win_is_valid(card.win) then
+  vim.api.nvim_win_close(card.win, true)
+end
+
+-- 7f. Waveform -> RTL: `gd` (goto_definition) jumps to declaration line without closing waveform split
+local wave_win = ui.get_session().win
+vim.api.nvim_set_current_win(wave_win)
+check(ui.select_signal("TOP.uart_tx.shift_reg"), "select shift_reg in waveform split")
+local jumped, jerr = vimwave.goto_definition()
+check(jumped ~= nil and jerr == nil, "goto_definition must succeed: " .. tostring(jerr))
+check(jumped.buf == sv_buf and jumped.line == 24,
+  string.format("goto_definition for shift_reg must land on line 24 (got buf=%s line=%s)", tostring(jumped.buf), tostring(jumped.line)))
+check(vim.api.nvim_win_is_valid(wave_win), "goto_definition must NOT close the waveform split")
+
+-- 7g. Multi-instance synthetic VCD (top.u0.cnt vs top.u1.cnt) + :VimwaveScope top.u1 switching
+local multi_vcd = vim.fn.tempname() .. "_multi.vcd"
+local multi_sv = vim.fn.tempname() .. "_counter.sv"
+write_file(multi_vcd, table.concat({
+  "$timescale 1ns $end",
+  "$scope module top $end",
+  "$scope module u0 $end",
+  "$var reg 8 ! cnt [7:0] $end",
+  "$upscope $end",
+  "$scope module u1 $end",
+  "$var reg 8 \" cnt [7:0] $end",
+  "$upscope $end",
+  "$upscope $end",
+  "$enddefinitions $end",
+  "#0", "b00000000 !", "b00000000 \"",
+  "#5", "b00010001 !", "b10101010 \"",
+  "#10", "b00100010 !", "b10111011 \"",
+}, "\n"))
+write_file(multi_sv, table.concat({
+  "module counter (",
+  "    output logic [7:0] cnt",
+  ");",
+  "endmodule",
+}, "\n"))
+
+vim.api.nvim_set_current_win(sv_win)
+vim.cmd("edit " .. vim.fn.fnameescape(multi_sv))
+local cnt_buf = vim.api.nvim_get_current_buf()
+check(ui.open(multi_vcd), "open multi-instance VCD")
+ui.goto_time(5)
+
+local def_scope = rtl.resolve_scope(cnt_buf)
+check(def_scope == "top.u0", "deterministic tie-break must pick top.u0 first, got: " .. tostring(def_scope))
+local m_u0 = get_rtl_extmarks(cnt_buf)
+check(m_u0[2] and m_u0[2].text:find("cnt=0x11", 1, true) ~= nil,
+  "top.u0 must render cnt=0x11 at T=5, got: " .. tostring(m_u0[2] and m_u0[2].text))
+
+-- Switch via :VimwaveScope top.u1 -> extmarks immediately update to u1's value (0xAA)
+vim.api.nvim_set_current_win(sv_win)
+vim.cmd("VimwaveScope top.u1")
+check(vim.b[cnt_buf].vimwave_scope == "top.u1", ":VimwaveScope must set vim.b[buf].vimwave_scope")
+local m_u1 = get_rtl_extmarks(cnt_buf)
+check(m_u1[2] and m_u1[2].text:find("cnt=0xAA", 1, true) ~= nil,
+  "after :VimwaveScope top.u1, extmark must update to cnt=0xAA, got: " .. tostring(m_u1[2] and m_u1[2].text))
+
+-- 7h. Debouncing & observability measurement under rapid scrubbing
+vimwave.setup({
+  label_width = 20,
+  val_width = 14,
+  rtl = {
+    live_extmarks = true,
+    debounce_ms = 25,
+  },
+})
+rtl.reset_stats()
+for _ = 1, 8 do
+  ui.step(1)
+end
+vim.wait(120, function()
+  return rtl.get_stats().refresh_count >= 1
+end, 5)
+local deb_stats = rtl.get_stats()
+check(deb_stats.coalesced_skips >= 5,
+  "rapid 8x scrubbing must coalesce timer skips (got " .. deb_stats.coalesced_skips .. ")")
+check(deb_stats.rpc_calls <= 2,
+  "debounced 8x scrubbing must coalesce into <=2 RPCs (got " .. deb_stats.rpc_calls .. ")")
+check(deb_stats.parse_cache_hits >= 1,
+  "repeated scrubs must hit parse cache (got " .. deb_stats.parse_cache_hits .. ")")
+print(string.format(
+  "[rtl perf] avg_refresh=%.3fms last_refresh=%.3fms rpc_calls=%d coalesced_skips=%d parse_cache_hits=%d",
+  deb_stats.avg_refresh_ms, deb_stats.last_refresh_ms, deb_stats.rpc_calls,
+  deb_stats.coalesced_skips, deb_stats.parse_cache_hits
+))
+
+-- 7i. Toggle off & :VimwaveClose leave ZERO stale extmarks
+check(vimwave.toggle_annotations() == false, "toggle_annotations() must disable annotations")
+local _, cnt_off = get_rtl_extmarks(cnt_buf)
+check(cnt_off == 0, "toggling annotations off must leave 0 extmarks, got " .. cnt_off)
+
+check(vimwave.toggle_annotations() == true, "toggle_annotations() must re-enable annotations")
+local _, cnt_on = get_rtl_extmarks(cnt_buf)
+check(cnt_on > 0, "re-enabling annotations must restore extmarks")
+
+ui.close()
+local _, cnt_closed = get_rtl_extmarks(cnt_buf)
+local _, sv_closed = get_rtl_extmarks(sv_buf)
+check(cnt_closed == 0 and sv_closed == 0,
+  string.format(":VimwaveClose must leave 0 stale extmarks (cnt=%d, sv=%d)", cnt_closed, sv_closed))
+
+os.remove(multi_vcd)
+os.remove(multi_sv)
 os.remove(tmp_vcd)
 ui.close()
 rpc.stop()

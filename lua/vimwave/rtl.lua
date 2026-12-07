@@ -696,6 +696,10 @@ local function get_window_line_range(win, buf)
   if not ok or top < 1 or bot < top then
     return 1, line_count
   end
+  local win_h = vim.api.nvim_win_get_height(win)
+  if (bot - top + 1) < win_h then
+    bot = math.min(line_count, top + win_h - 1)
+  end
   return math.max(1, top), math.min(line_count, bot)
 end
 

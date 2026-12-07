@@ -73,9 +73,10 @@ Every invariant below is covered by automated Rust (`cargo test --release`) and 
 | `ping` | `{}` | `{ status, version }` |
 | `wave/open` | `{ path }` | `{ path, timescale, time_min, time_max, num_steps, num_signals, translators }` |
 | `wave/reload` | `{}` | Same as `wave/open` (preserves prior state on error) |
-| `wave/hierarchy` | `{}` | `{ signals: [{ id, full_name, name, width, var_type }] }` |
+| `wave/hierarchy` | `{ scope? }` | `{ signals: [{ id, full_name, name, width, var_type }] }` |
+| `wave/scopes` | `{}` | `{ scopes: [{ scope, leaf, signal_count }] }` |
 | `wave/query_window` | `{ signal_ids, t_start, t_end, width, formats }` | `{ t_start, t_end, width, tracks: [{ id, name, full_name, width, var_type, format, cells }] }` |
-| `wave/value_at` | `{ signal_ids, time, formats }` | `{ time, values: [{ id, name, width, bin, hex, display, kind }] }` |
+| `wave/value_at` | `{ signal_ids, time, formats, include_changed?, include_radices? }` | `{ time, values: [{ id, name, width, bin, hex, display, kind, changed?, udec?, sdec? }] }` |
 | `wave/edge` | `{ signal_id, time, direction, kind }` | `{ found, time, value }` |
 | `wave/measure` | `{ t_a, t_b, clock_id? }` | `{ t_a, t_b, delta_t, delta_str, freq_str?, clock_cycles? }` |
 | `wave/translators` | `{}` | `{ translators: [...] }` |
@@ -98,8 +99,11 @@ Every invariant below is covered by automated Rust (`cargo test --release`) and 
 - **M0 (Done):** Rust workspace + `vimwave-daemon` (`wellen 0.25.7`) + NDJSON JSON-RPC 2.0 + Verilator FST & edge-case VCD fixtures.
 - **M1 (Done — hardened baseline):**
   - Full Neovim UI (`config`, `rpc`, `render`, `ui`, `init`, `plugin`), Surfer `ValueKind` + `.map` translators, exact `u128` monotonic LOD sweeps, O(1) clock counting, settled delta-cycle semantics, name-stable reloads, full Rust + RPC + headless Neovim test suite.
-- **M2 (Next — RTL ↔ Waveform Linking & Senior Workflow):**
-  - **Live RTL extmarks** on `.sv`/`.v` buffers showing exact signal values at cursor `T` + `<leader>wa` add-wire-under-cursor (Treesitter/LSP scope resolution with zero-toolchain fallback).
+- **M2a (Done — Live RTL ↔ Waveform Source Linking):**
+  - Zero-toolchain scope & identifier resolution (`lua/vimwave/rtl.lua`: explicit `b:vimwave_scope`, automatic leaf+overlap inference across Verilator & Icarus hierarchies, optional Treesitter/LSP upgrade hooks).
+  - Debounced, single-RPC batched `vimwave_rtl` extmarks honoring Surfer `.map` translators, `ValueKind` highlights, and cycle-change highlights (`VimwaveRtlChanged`).
+  - Bidirectional commands & keymaps: `:VimwaveWatch` (`<leader>wa`), `:VimwaveInspect` (`<leader>wi`), `:VimwaveScope` (`<leader>ws`), `:VimwaveAnnotate*`, plus waveform-split `gd` (goto declaration) and `s` (toggle RTL extmarks).
+- **M2b (Next — Hierarchy Browser, Search & Workspace Persistence):**
   - **Hierarchy scope browser** (tree / fuzzy scope navigation for 5,000+ net designs) + **value / X / expression search** (`/` in time).
   - **`.vimwave.json` workspace persistence**, `fs_event` auto-reload after sim runs, named markers (`ma`/`'a`), and clock-cycle grid shading.
 - **M3 (Protocol Decoders, Sim Runner & Surfer WCP Bridge):**

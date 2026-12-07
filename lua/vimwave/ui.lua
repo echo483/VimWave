@@ -561,9 +561,13 @@ function M.open(path)
     end
   end
 
-  -- Reuse existing vimwave window if still valid instead of leaking splits
+  -- Reuse existing vimwave window if still valid and showing vimwave buffer
   local win, buf
-  if session and vim.api.nvim_win_is_valid(session.win) and vim.api.nvim_buf_is_valid(session.buf) then
+  if session
+    and vim.api.nvim_win_is_valid(session.win)
+    and vim.api.nvim_buf_is_valid(session.buf)
+    and vim.api.nvim_win_get_buf(session.win) == session.buf
+  then
     win = session.win
     buf = session.buf
     vim.api.nvim_set_current_win(win)
