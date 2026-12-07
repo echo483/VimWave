@@ -89,16 +89,48 @@ pub struct HierarchyResult {
     pub signals: Vec<SignalInfo>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ScopesParams {
+    /// Optional parent scope filter:
+    /// - `None`: returns all scopes (populated only unless `include_empty = true`).
+    /// - `Some("")`: returns root-level scopes (including container scopes).
+    /// - `Some("top.u_foo")`: returns immediate child scopes of `"top.u_foo"`.
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub include_empty: bool,
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct ScopeInfo {
     pub scope: String,
+    pub parent: String,
     pub leaf: String,
     pub signal_count: usize,
+    pub child_scope_count: usize,
+    pub total_signals: usize,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ScopesResult {
     pub scopes: Vec<ScopeInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchSignalsParams {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub scope_prefix: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchSignalsResult {
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub signals: Vec<SignalInfo>,
 }
 
 #[derive(Debug, Deserialize)]

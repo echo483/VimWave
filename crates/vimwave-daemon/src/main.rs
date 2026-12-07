@@ -1,5 +1,6 @@
 mod engine;
 mod protocol;
+mod search;
 mod translator;
 
 use std::io::{self, BufRead, Write};
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use crate::engine::WaveformEngine;
 use crate::protocol::{
     EdgeParams, HierarchyParams, LoadMappingsParams, MeasureParams, OpenParams, QueryWindowParams,
-    RpcRequest, RpcResponse, ValueAtParams,
+    RpcRequest, RpcResponse, ScopesParams, SearchSignalsParams, ValueAtParams,
 };
 
 /// Upper bound on a single NDJSON request line (16 MiB) to guard against OOM on malformed streams.
@@ -155,9 +156,28 @@ fn handle_request(
                 .and_then(|p| engine.hierarchy(p.scope.as_deref()))
                 .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
         }
-        "wave/scopes" => engine
-            .scopes()
-            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
+        "wave/scopes" => {
+            let parsed = if params.is_null() {
+                Ok(ScopesParams::default())
+            } else {
+                serde_json::from_value::<ScopesParams>(params)
+                    .map_err(|e| format!("invalid params: {e}"))
+            };
+            parsed
+                .and_then(|p| engine.scopes(p))
+                .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+        }
+        "wave/search_signals" => {
+            let parsed = if params.is_null() {
+                Ok(SearchSignalsParams::default())
+            } else {
+                serde_json::from_value::<SearchSignalsParams>(params)
+                    .map_err(|e| format!("invalid params: {e}"))
+            };
+            parsed
+                .and_then(|p| engine.search_signals(p))
+                .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+        }
         "wave/query_window" => serde_json::from_value::<QueryWindowParams>(params)
             .map_err(|e| format!("invalid params: {e}"))
             .and_then(|p| engine.query_window(p))

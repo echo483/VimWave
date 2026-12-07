@@ -9,9 +9,11 @@ use wellen::{
 
 use crate::protocol::{
     EdgeParams, EdgeResult, HierarchyResult, LoadMappingsResult, MeasureParams, MeasureResult,
-    OpenResult, QueryWindowParams, QueryWindowResult, ScopeInfo, ScopesResult, SignalInfo,
-    SignalSample, TrackWindow, ValueAtParams, ValueAtResult, WindowCell,
+    OpenResult, QueryWindowParams, QueryWindowResult, ScopeInfo, ScopesParams, ScopesResult,
+    SearchSignalsParams, SearchSignalsResult, SignalInfo, SignalSample, TrackWindow,
+    ValueAtParams, ValueAtResult, WindowCell,
 };
+use crate::search::{DEFAULT_SEARCH_LIMIT, search_signals};
 use crate::translator::{MappingTranslator, TranslatorRegistry, format_hex};
 
 /// Resource safety caps to prevent OOM on malformed/hostile RPC inputs.
@@ -24,6 +26,7 @@ pub struct WaveformEngine {
     timescale: Option<Timescale>,
     signals: Vec<SignalInfo>,
     scopes: Vec<ScopeInfo>,
+    scope_children: HashMap<String, Vec<usize>>,
     scope_to_signals: HashMap<String, Vec<usize>>,
     id_to_ref: HashMap<u32, SignalRef>,
     id_to_info: HashMap<u32, SignalInfo>,
@@ -42,6 +45,7 @@ impl WaveformEngine {
             timescale: None,
             signals: Vec::new(),
             scopes: Vec::new(),
+            scope_children: HashMap::new(),
             scope_to_signals: HashMap::new(),
             id_to_ref: HashMap::new(),
             id_to_info: HashMap::new(),
@@ -117,6 +121,7 @@ impl WaveformEngine {
 
         let mut signals = Vec::new();
         let mut scopes = Vec::new();
+        let mut scope_children = HashMap::new();
         let mut scope_to_signals = HashMap::new();
         let mut id_to_ref = HashMap::new();
         let mut id_to_info = HashMap::new();
@@ -125,6 +130,7 @@ impl WaveformEngine {
             wf.hierarchy(),
             &mut signals,
             &mut scopes,
+            &mut scope_children,
             &mut scope_to_signals,
             &mut id_to_ref,
             &mut id_to_info,
@@ -136,6 +142,7 @@ impl WaveformEngine {
         self.timescale = ts_opt;
         self.signals = signals;
         self.scopes = scopes;
+        self.scope_children = scope_children;
         self.scope_to_signals = scope_to_signals;
         self.id_to_ref = id_to_ref;
         self.id_to_info = id_to_info;
@@ -177,12 +184,46 @@ impl WaveformEngine {
         Ok(HierarchyResult { signals })
     }
 
-    pub fn scopes(&self) -> Result<ScopesResult, String> {
+    pub fn scopes(&self, params: ScopesParams) -> Result<ScopesResult, String> {
         if self.waveform.is_none() {
             return Err("no waveform open".to_string());
         }
-        Ok(ScopesResult {
-            scopes: self.scopes.clone(),
+        let scopes = match params.parent {
+            Some(parent) => self
+                .scope_children
+                .get(&parent)
+                .map(|idxs| {
+                    idxs.iter()
+                        .map(|&i| self.scopes[i].clone())
+                        .filter(|s| params.include_empty || s.total_signals > 0)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => self
+                .scopes
+                .iter()
+                .filter(|s| params.include_empty || s.signal_count > 0)
+                .cloned()
+                .collect(),
+        };
+        Ok(ScopesResult { scopes })
+    }
+
+    pub fn search_signals(&self, params: SearchSignalsParams) -> Result<SearchSignalsResult, String> {
+        if self.waveform.is_none() {
+            return Err("no waveform open".to_string());
+        }
+        let limit = params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+        let outcome = search_signals(
+            &self.signals,
+            &params.query,
+            params.scope_prefix.as_deref(),
+            limit,
+        )?;
+        Ok(SearchSignalsResult {
+            total_matches: outcome.total_matches,
+            truncated: outcome.truncated,
+            signals: outcome.signals,
         })
     }
 
@@ -645,11 +686,13 @@ fn collect_hierarchy(
     hier: &Hierarchy,
     signals: &mut Vec<SignalInfo>,
     scopes: &mut Vec<ScopeInfo>,
+    scope_children: &mut HashMap<String, Vec<usize>>,
     scope_to_signals: &mut HashMap<String, Vec<usize>>,
     id_to_ref: &mut HashMap<u32, SignalRef>,
     id_to_info: &mut HashMap<u32, SignalInfo>,
 ) {
     let mut next_id = 1u32;
+    let mut scope_path_to_idx: HashMap<String, usize> = HashMap::new();
     for scope_ref in hier.scopes() {
         walk_scope(
             hier,
@@ -658,6 +701,8 @@ fn collect_hierarchy(
             &mut next_id,
             signals,
             scopes,
+            scope_children,
+            &mut scope_path_to_idx,
             scope_to_signals,
             id_to_ref,
             id_to_info,
@@ -673,10 +718,12 @@ fn walk_scope(
     next_id: &mut u32,
     signals: &mut Vec<SignalInfo>,
     scopes: &mut Vec<ScopeInfo>,
+    scope_children: &mut HashMap<String, Vec<usize>>,
+    scope_path_to_idx: &mut HashMap<String, usize>,
     scope_to_signals: &mut HashMap<String, Vec<usize>>,
     id_to_ref: &mut HashMap<u32, SignalRef>,
     id_to_info: &mut HashMap<u32, SignalInfo>,
-) {
+) -> usize {
     let scope = &hier[scope_ref];
     let scope_name = scope.name(hier);
     let full_prefix = if prefix.is_empty() {
@@ -685,6 +732,35 @@ fn walk_scope(
         prefix.to_string()
     } else {
         format!("{prefix}.{scope_name}")
+    };
+
+    // Register (or merge) this scope node BEFORE recursing so `scopes` preserves pre-order
+    // traversal and pure container scopes (0 local signals, >0 child scopes) exist in the tree.
+    let scope_idx = if !full_prefix.is_empty() {
+        if let Some(&existing) = scope_path_to_idx.get(&full_prefix) {
+            Some(existing)
+        } else {
+            let idx = scopes.len();
+            let leaf = full_prefix
+                .rsplit('.')
+                .next()
+                .unwrap_or(&full_prefix)
+                .to_string();
+            let parent = prefix.to_string();
+            scopes.push(ScopeInfo {
+                scope: full_prefix.clone(),
+                parent: parent.clone(),
+                leaf,
+                signal_count: 0,
+                child_scope_count: 0,
+                total_signals: 0,
+            });
+            scope_path_to_idx.insert(full_prefix.clone(), idx);
+            scope_children.entry(parent).or_default().push(idx);
+            Some(idx)
+        }
+    } else {
+        None
     };
 
     let mut local_indices = Vec::new();
@@ -719,36 +795,39 @@ fn walk_scope(
         local_indices.push(sig_idx);
     }
 
+    let local_count = local_indices.len();
     if !local_indices.is_empty() {
-        let leaf = full_prefix
-            .rsplit('.')
-            .next()
-            .unwrap_or(&full_prefix)
-            .to_string();
-        scopes.push(ScopeInfo {
-            scope: full_prefix.clone(),
-            leaf,
-            signal_count: local_indices.len(),
-        });
         scope_to_signals
             .entry(full_prefix.clone())
             .or_default()
             .extend(local_indices);
     }
 
+    let mut child_total = 0usize;
     for child in scope.scopes(hier) {
-        walk_scope(
+        child_total += walk_scope(
             hier,
             child,
             &full_prefix,
             next_id,
             signals,
             scopes,
+            scope_children,
+            scope_path_to_idx,
             scope_to_signals,
             id_to_ref,
             id_to_info,
         );
     }
+
+    let subtree_total = local_count + child_total;
+    if let Some(idx) = scope_idx {
+        let child_count = scope_children.get(&full_prefix).map_or(0, Vec::len);
+        scopes[idx].signal_count += local_count;
+        scopes[idx].child_scope_count = child_count;
+        scopes[idx].total_signals += subtree_total;
+    }
+    subtree_total
 }
 
 fn time_to_idx(tt: &[u64], time: u64) -> TimeTableIdx {
@@ -1378,12 +1457,22 @@ mod tests {
 
         let mut engine = WaveformEngine::new();
         engine.open(fst_path).expect("open uart_tx.fst");
-        let scopes = engine.scopes().expect("scopes");
+        let scopes = engine.scopes(ScopesParams::default()).expect("scopes");
         assert!(
             scopes.scopes.iter().any(|s| s.scope == "TOP.uart_tx" && s.leaf == "uart_tx" && s.signal_count >= 5),
             "expected TOP.uart_tx scope, got {:?}",
             scopes.scopes
         );
+        let root_scopes = engine
+            .scopes(ScopesParams {
+                parent: Some(String::new()),
+                include_empty: false,
+            })
+            .expect("root scopes");
+        assert_eq!(root_scopes.scopes.len(), 1);
+        assert_eq!(root_scopes.scopes[0].scope, "TOP");
+        assert_eq!(root_scopes.scopes[0].child_scope_count, 1);
+
         let scoped = engine
             .hierarchy(Some("TOP.uart_tx"))
             .expect("scoped hierarchy");
@@ -1407,11 +1496,171 @@ mod tests {
 
         // Icarus VCD has tb_uart_tx.dut scope
         engine.open(vcd_path).expect("open uart_tx_iverilog.vcd");
-        let iv_scopes = engine.scopes().expect("iv scopes");
+        let iv_scopes = engine.scopes(ScopesParams::default()).expect("iv scopes");
         assert!(
             iv_scopes.scopes.iter().any(|s| s.scope == "tb_uart_tx.dut" && s.leaf == "dut"),
             "expected tb_uart_tx.dut scope, got {:?}",
             iv_scopes.scopes
         );
+    }
+
+    #[test]
+    fn synthetic_50k_signal_scope_tree_and_fuzzy_search() {
+        use std::io::{BufWriter, Write};
+        use std::time::Instant;
+
+        // Synthesize a realistic 3-level 50,000-signal SoC hierarchy:
+        //   soc (0 local vars — pure container!)
+        //     └─ cluster_0..4 (5 clusters, 0 local vars each)
+        //          └─ lane_000..099 (100 lanes per cluster = 500 leaf scopes)
+        //               └─ 100 signals per lane (incl. price, qty, valid, reject_code, sig_00..95)
+        let vcd_path = std::env::temp_dir().join("vimwave_50k_soc_hierarchy.vcd");
+        {
+            let f = std::fs::File::create(&vcd_path).expect("create 50k vcd");
+            let mut w = BufWriter::with_capacity(1 << 20, f);
+            writeln!(w, "$timescale 1ns $end").unwrap();
+            writeln!(w, "$scope module soc $end").unwrap();
+            let mut code_num = 0usize;
+            let mut mk_id = || -> String {
+                let mut n = code_num;
+                code_num += 1;
+                let mut s = Vec::with_capacity(4);
+                loop {
+                    s.push((b'!' + (n % 94) as u8) as char);
+                    n /= 94;
+                    if n == 0 {
+                        break;
+                    }
+                    n -= 1;
+                }
+                s.into_iter().collect()
+            };
+
+            let mut first_id = String::new();
+            for c in 0..5 {
+                writeln!(w, "$scope module cluster_{c} $end").unwrap();
+                for l in 0..100 {
+                    writeln!(w, "$scope module lane_{l:03} $end").unwrap();
+                    let id_p = mk_id();
+                    if first_id.is_empty() {
+                        first_id = id_p.clone();
+                    }
+                    writeln!(w, "$var wire 64 {id_p} price [63:0] $end").unwrap();
+                    writeln!(w, "$var wire 32 {} qty [31:0] $end", mk_id()).unwrap();
+                    writeln!(w, "$var wire 1 {} valid $end", mk_id()).unwrap();
+                    writeln!(w, "$var wire 4 {} reject_code [3:0] $end", mk_id()).unwrap();
+                    for k in 0..96 {
+                        writeln!(w, "$var wire 8 {} net_{k:02} [7:0] $end", mk_id()).unwrap();
+                    }
+                    writeln!(w, "$upscope $end").unwrap();
+                }
+                writeln!(w, "$upscope $end").unwrap();
+            }
+            writeln!(w, "$upscope $end").unwrap();
+            writeln!(w, "$enddefinitions $end").unwrap();
+            writeln!(w, "#0\nb0 {first_id}\n#10\nb1010 {first_id}").unwrap();
+            w.flush().unwrap();
+        }
+
+        let mut engine = WaveformEngine::new();
+        let t0 = Instant::now();
+        let meta = engine.open(vcd_path.to_str().unwrap()).expect("open 50k vcd");
+        let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(meta.num_signals, 50_000);
+
+        // 1. Pure container root scope `soc` (signal_count=0, child_scope_count=5, total_signals=50_000)
+        let t_root = Instant::now();
+        let roots = engine
+            .scopes(ScopesParams {
+                parent: Some(String::new()),
+                include_empty: false,
+            })
+            .unwrap();
+        let root_ms = t_root.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(roots.scopes.len(), 1);
+        assert_eq!(roots.scopes[0].scope, "soc");
+        assert_eq!(roots.scopes[0].signal_count, 0);
+        assert_eq!(roots.scopes[0].child_scope_count, 5);
+        assert_eq!(roots.scopes[0].total_signals, 50_000);
+
+        // 2. Tree expansion O(1): soc.cluster_2 -> 100 lanes
+        let lanes = engine
+            .scopes(ScopesParams {
+                parent: Some("soc.cluster_2".to_string()),
+                include_empty: false,
+            })
+            .unwrap();
+        assert_eq!(lanes.scopes.len(), 100);
+        assert_eq!(lanes.scopes[42].scope, "soc.cluster_2.lane_042");
+        assert_eq!(lanes.scopes[42].signal_count, 100);
+
+        // 3. O(K) scoped hierarchy fetch
+        let t_hier = Instant::now();
+        let lane_sigs = engine.hierarchy(Some("soc.cluster_2.lane_042")).unwrap();
+        let hier_ms = t_hier.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(lane_sigs.signals.len(), 100);
+
+        // 4. Bounded top-K search across all 50,000 signals ("price" matches 500, capped at 25)
+        let t_srch = Instant::now();
+        let res = engine
+            .search_signals(SearchSignalsParams {
+                query: "price".to_string(),
+                scope_prefix: None,
+                limit: Some(25),
+            })
+            .unwrap();
+        let srch_ms = t_srch.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res.total_matches, 500);
+        assert!(res.truncated);
+        assert_eq!(res.signals.len(), 25);
+        assert!(res.signals.iter().all(|s| s.name == "price"));
+
+        // 5. Multi-token fuzzy search ("cluster_2 lane_042 rjct")
+        let fuzzy = engine
+            .search_signals(SearchSignalsParams {
+                query: "cluster_2 lane_042 rjct".to_string(),
+                scope_prefix: None,
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(fuzzy.total_matches, 1);
+        assert_eq!(fuzzy.signals[0].full_name, "soc.cluster_2.lane_042.reject_code");
+
+        // 6. Sibling-prefix isolation: `soc.cluster_2` must NEVER leak `soc.cluster_20` or sibling clusters
+        let scoped_srch = engine
+            .search_signals(SearchSignalsParams {
+                query: "vld".to_string(),
+                scope_prefix: Some("soc.cluster_2".to_string()),
+                limit: Some(10),
+            })
+            .unwrap();
+        assert_eq!(scoped_srch.total_matches, 100);
+        assert!(scoped_srch.truncated);
+        assert!(scoped_srch
+            .signals
+            .iter()
+            .all(|s| s.full_name.starts_with("soc.cluster_2.") && s.name == "valid"));
+
+        // 7. Adversarial search bounds
+        assert!(engine
+            .search_signals(SearchSignalsParams {
+                query: "price".to_string(),
+                scope_prefix: None,
+                limit: Some(0),
+            })
+            .is_err());
+        assert!(engine
+            .search_signals(SearchSignalsParams {
+                query: "price".to_string(),
+                scope_prefix: None,
+                limit: Some(501),
+            })
+            .is_err());
+
+        println!(
+            "[stress 50k signals / 506 scopes] open={open_ms:.2}ms root_scopes={root_ms:.3}ms scoped_hier(100)={hier_ms:.3}ms search(50k->25)={srch_ms:.3}ms"
+        );
+        assert!(srch_ms < 250.0, "50k fuzzy search too slow: {srch_ms:.2}ms");
+        let _ = std::fs::remove_file(&vcd_path);
     }
 }

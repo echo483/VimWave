@@ -147,11 +147,45 @@ def main():
         assert v["changed"] is True, v
         assert "udec" in v and "sdec" in v, v
 
-        # 12. Final liveness ping
-        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 14, "method": "ping", "params": {}}))
+        # 12. Tree wave/scopes (parent="") + wave/search_signals (fuzzy, GL escaped, adversarial limit)
+        r = send_and_recv(
+            proc,
+            json.dumps({"jsonrpc": "2.0", "id": 14, "method": "wave/scopes", "params": {"parent": ""}}),
+        )
+        assert len(r["result"]["scopes"]) == 1 and r["result"]["scopes"][0]["total_signals"] == 7, r
+
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "wave/search_signals",
+                    "params": {"query": "cell[0]", "limit": 10},
+                }
+            ),
+        )
+        assert r["result"]["total_matches"] == 1 and r["result"]["truncated"] is False, r
+        assert "gl_net.cell[0]" in r["result"]["signals"][0]["full_name"], r
+
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 16,
+                    "method": "wave/search_signals",
+                    "params": {"query": "clk", "limit": 9999},
+                }
+            ),
+        )
+        assert "error" in r and "out of bounds" in r["error"]["message"], r
+
+        # 13. Final liveness ping
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 17, "method": "ping", "params": {}}))
         assert r["result"]["status"] == "ok", r
 
-        print("PASS: all 14 stdio JSON-RPC robustness checks passed")
+        print("PASS: all 17 stdio JSON-RPC robustness checks passed")
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)
