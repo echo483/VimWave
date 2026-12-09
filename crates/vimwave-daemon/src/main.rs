@@ -1,3 +1,4 @@
+mod bench;
 mod engine;
 mod find;
 mod protocol;
@@ -20,6 +21,11 @@ use crate::protocol::{
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
+    if std::env::args().any(|a| a == "--bench") {
+        bench::run();
+        return;
+    }
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();

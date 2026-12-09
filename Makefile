@@ -1,7 +1,10 @@
-.PHONY: build test test-rust test-rpc test-ui fixtures clean
+.PHONY: build bench test test-rust test-rpc test-ui fixtures clean
 
 build:
 	cargo build --release
+
+bench: build
+	./target/release/vimwave-daemon --bench
 
 fixtures:
 	$(MAKE) -C fixtures/uart_tx all

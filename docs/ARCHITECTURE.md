@@ -79,6 +79,7 @@ Every invariant below is covered by automated Rust (`cargo test --release`) and 
 | `wave/query_window` | `{ signal_ids, t_start, t_end, width, formats }` | `{ t_start, t_end, width, tracks: [{ id, name, full_name, width, var_type, format, cells }] }` |
 | `wave/value_at` | `{ signal_ids, time, formats, include_changed?, include_radices? }` | `{ time, values: [{ id, name, width, bin, hex, display, kind, changed?, udec?, sdec? }] }` |
 | `wave/edge` | `{ signal_id, time, direction, kind }` | `{ found, time, value }` |
+| `wave/find` | `{ expr, time, direction, preferred_ids?, formats? }` | `{ found, time, expr, resolved }` (k-way event-merge over `time_indices()`) |
 | `wave/measure` | `{ t_a, t_b, clock_id? }` | `{ t_a, t_b, delta_t, delta_str, freq_str?, clock_cycles? }` |
 | `wave/translators` | `{ width? }` | `{ translators: [...] }` (width-filtered when `width` provided) |
 | `wave/load_mappings` | `{ path }` | `{ loaded: [...], translators: [...] }` |
@@ -93,9 +94,11 @@ Every invariant below is covered by automated Rust (`cargo test --release`) and 
 | `crates/vimwave-daemon/src/protocol.rs` | Typed JSON-RPC 2.0 request/response structs |
 | `crates/vimwave-daemon/src/engine.rs` | `WaveformEngine` (`wellen`), scope/signal indices, exact `u128` LOD, settled delta cycles, O(1) clock counts |
 | `crates/vimwave-daemon/src/search.rs` | Zero-alloc ASCII-folded segment-aware fuzzy scorer + bounded min-heap top-K selection |
+| `crates/vimwave-daemon/src/find.rs` | Condition expression parser (`==`, `!=`, `has_x`, `has_z`, `&&`) + k-way event-merge over `time_indices()` |
+| `crates/vimwave-daemon/src/bench.rs` | Reproducible `--bench` latency suite (`make bench`) |
 | `crates/vimwave-daemon/src/translator.rs` | Surfer `ValueKind`, `.map` parser, arbitrary-width radices, exact `q<I>.<F>`/`uq<I>.<F>` fixed-point, `be_hex` |
-| `lua/vimwave/{config,rpc,render,ui,picker,init}.lua` | User config, non-blocking scheduled JSON-RPC, display-width renderer, pipelined async `render_gen` UI, two-pane live picker |
-| `lua/vimwave/rtl/{state,parse,annotate,actions}.lua` | Modular RTL linking: pure-Lua SV lexer + lazy scope resolver, async extmarks, `:VimwaveWatch`/`:VimwaveInspect`/`:VimwaveScope`/`gd` |
+| `lua/vimwave/{config,rpc,render,ui,picker,workspace,init}.lua` | User config, non-blocking JSON-RPC, renderer, pipelined async `render_gen` UI, two-pane picker, `.vimwave.json`/`.gtkw` workspace persistence & `fs_event` auto-reload |
+| `lua/vimwave/rtl/{state,parse,annotate,actions}.lua` | Modular RTL linking: pure-Lua SV lexer + lazy scope resolver, async extmarks, `:Wave watch`/`:Wave inspect`/`:Wave scope`/`gd` |
 
 ---
 

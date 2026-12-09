@@ -1,120 +1,129 @@
 # vimwave
 
-**Native Neovim waveform viewer and RTL debugging frontend for FPGA & ASIC workflows.**
+A Neovim waveform viewer for VCD, FST, and GHW dumps, backed by a Rust daemon on [`wellen`](https://github.com/ekiwi/wellen).
 
-`vimwave` puts the tight **edit → simulate → inspect** loop *inside* Neovim — including over SSH/tmux on headless build servers — backed by a Rust daemon built on [`wellen`](https://github.com/ekiwi/wellen) (the same waveform engine powering [Surfer](https://surfer-project.org/)).
+It is built for the tight edit → simulate → inspect loop inside a terminal (including over SSH/tmux), where switching to GTKWave or Surfer to check 5–15 signals is unnecessary overhead. It does not try to replace a full GUI viewer for 200-signal exploration or analog plots.
 
-- **Vim motions over time:** `w`/`b` jump to next/previous signal edges, `W`/`B`/`e`/`E` jump to rising/falling edges, `0`/`$`/`g` navigate timestamps, `m` drops a measurement marker with live `Δt`, frequency, and reference-clock cycle counts.
-- **Live RTL ↔ Waveform linking:** Scrubbing time `T` paints live signal values inline onto your editable `.sv`/`.v` buffers via debounced extmarks (`<leader>wa` watch under cursor, `<leader>wi` hover card, `<leader>ws` switch instance scope, `gd` jump back to RTL declaration).
-- **Scales to 50k+ net chips:** Lazy large-hierarchy mode, O(1) Scope Tree browser (`a`), and live-as-you-type zero-allocation fuzzy signal search (`/`).
-- **Hardware & Quant FPGA format fidelity:** 4/9-state logic (`X`/`Z`/`U`/`W`/`-`), arbitrary-width buses, escaped gate-level identifiers (`\gl_net.cell[0]`), `real`/`string`/`event` signals, settled delta-cycle semantics, exact `q<I>.<F>`/`uq<I>.<F>` fixed-point, `be_hex` network byte order, and Surfer `.surfer/mappings/*.map` translators (`ValueKind` highlights).
-- **Fast, non-blocking, zero-dependency Lua frontend:** Pipelined async rendering with monotonic `render_gen` stale-reply discarding, exact `u128` column math, O(1) clock-cycle counting, bounded RPC framing, and panic-isolated reloads.
+## What it does
 
-## Benchmarks (release build)
-
-| Workload | Operation | Measured Latency |
-| --- | --- | --- |
-| **100k-cycle / 200k-step VCD** | `wave/open` (header + time table) | ~4.2 ms |
-| **100k-cycle / 200k-step VCD** | `wave/query_window` (4 tracks × 120 cols LOD) | ~0.33 ms |
-| **100k-cycle / 200k-step VCD** | `wave/measure` (100,000 rising clock cycles) | ~1.3 ms |
-| **100k-cycle / 200k-step VCD** | `wave/edge` (midpoint rising-edge jump) | ~1–2 µs |
-| **50k-signal / 506-scope SoC** | `wave/scopes { parent }` (O(1) tree drill-down) | ~1 µs |
-| **50k-signal / 506-scope SoC** | `wave/search_signals` (zero-alloc top-25 fuzzy) | ~5.2 ms |
+- **Split waveform view inside Neovim:** Unicode 1-bit and bus tracks with 4/9-state logic (`X`, `Z`, `U`, `W`, `-`), arbitrary-width buses, glitch/multi-transition column indicators, escaped gate-level names, and `real`/`string`/`event` signals.
+- **Navigation and search in time:** Edge jumps (`w`/`b`/`W`/`B`/`e`/`E`), timestamp jumps (`0`/`$`/`g`), measurement marker with `Δt`/frequency/clock-cycle count (`m`, `c`), and multi-signal condition search (`?`, `n`/`N`, e.g. `valid == 1 && ready == 1`, `reject_code == ERR_COLLAR`, `has_x(data)`).
+- **Live RTL buffer annotations:** Scrubbing time `T` updates inline extmarks on open `.sv`/`.v` buffers (`<leader>wa` watch under cursor, `<leader>wi` hover card, `<leader>ws` switch instance scope, `gd` jump to declaration).
+- **Translators and formats:** `hex`, `bin`, `udec`, `sdec`, `be_hex`, `ascii`, exact fixed-point (`q<I>.<F>`, `uq<I>.<F>`), and Surfer `.surfer/mappings/*.map` files.
+- **Workflow persistence:** Saves/loads per-dump workspaces (`.vimwave.json`), imports GTKWave `.gtkw` signal lists and radix flags, and auto-reloads on file changes while remapping watched signals by full hierarchical name.
 
 ## Requirements
 
-- **Neovim 0.10+** (tested on 0.12)
-- **Rust toolchain** (`cargo`) to build `vimwave-daemon`
-- *Optional (for regenerating fixtures):* Verilator 5+, Icarus Verilog (`iverilog`/`vvp`)
+- Neovim 0.10+ (zero external Lua dependencies)
+- Rust toolchain (`cargo`)
+- Optional, for regenerating test fixtures: Verilator 5+, Icarus Verilog
 
-## Installation
+## Install
 
-Build the Rust daemon once:
+Build the daemon:
 
 ```bash
 cargo build --release
 ```
 
-Then add `vimwave` to your Neovim plugin manager (zero external Lua dependencies):
+Add the plugin (e.g. `lazy.nvim`):
 
 ```lua
--- lazy.nvim
 {
   "echo483/VimWave",
   build = "cargo build --release",
   config = function()
     require("vimwave").setup({
-      -- All options are optional; defaults shown:
-      split_cmd = "botright 16split", -- or "tabnew", "vsplit", etc.
-      label_width = 20,
-      val_width = 14,
-      default_watched_count = 12,     -- set 0 for huge SoC dumps
-      clock_patterns = { "^clk$", "^clock$", "^i_clk$", "^aclk$", "^ap_clk$", "^sys_clk$" },
-      mapping_dirs = {},
-      rpc_timeout_ms = 5000,
+      split_cmd = "botright 16split",
+      auto_reload = true,
+      auto_load_workspace = true,
+      default_watched_count = 12,
     })
   end,
 }
 ```
 
-Or try the Verilator dual-lane pre-trade risk gate fixture directly from a checkout:
+Try it on the included Verilator fixture:
 
 ```bash
 make fixtures build
 nvim --cmd "set rtp+=." fixtures/order_gate/risk_lane.sv \
-  -c "VimwaveOpen fixtures/order_gate/order_gate.fst"
+  -c "Wave open fixtures/order_gate/order_gate.fst"
 ```
 
-## Architecture
+## Commands
 
-```text
-Neovim (Lua, zero deps) ── NDJSON JSON-RPC 2.0 over stdio ──> vimwave-daemon (Rust, wellen)
-```
+Everything lives under `:Wave <subcommand>` with tab completion. Passing a waveform path directly (`:Wave sim.fst`) is shorthand for `:Wave open`.
 
-The daemon parses VCD / FST / GHW lazily, buckets transitions server-side into display columns (LOD), and answers exact `value_at(T)`, edge jumps, and `Δt`/clock-cycle measurements. On `R` (reload), watched signals, radices, and pinned clocks remap by full hierarchical signal name so adding/removing wires in RTL never corrupts your view.
+| Command | Action |
+| --- | --- |
+| `:Wave open <file>` | Open a `.vcd`, `.fst`, or `.ghw` file |
+| `:Wave close` | Close the waveform split |
+| `:Wave reload` | Reload from disk (remaps watched signals by full name) |
+| `:Wave goto <time>` | Jump cursor to timestamp |
+| `:Wave find <expr>` | Find next timestamp matching condition (`a==1 && b!=0`, `has_x(s)`, `has_z(s)`) |
+| `:Wave format [fmt]` | Set or pick format for selected signal (`hex`, `udec`, `sdec`, `be_hex`, `q16.16`, `.map`) |
+| `:Wave pick` | Open hierarchical scope tree picker |
+| `:Wave search [query]` | Open daemon-side fuzzy signal search |
+| `:Wave map <path>` | Load a Surfer `.map` file or directory |
+| `:Wave watch` | Add RTL signal under cursor to waveform split |
+| `:Wave inspect` | Show floating value/radix card for signal under cursor |
+| `:Wave scope [scope]` | Bind or switch instance scope for current RTL buffer |
+| `:Wave annotate [on\|off\|toggle\|clear]` | Control live RTL inline extmarks |
+| `:Wave save [path]` | Save watched signals, formats, clock, and viewport (`.vimwave.json`) |
+| `:Wave load [path]` | Load saved workspace |
+| `:Wave gtkw <file.gtkw>` | Import signals and radices from a GTKWave `.gtkw` savefile |
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full system spec, edge-case matrix, RPC protocol, and M2/M3 roadmap.
-
-## Keybindings
+## Keybindings (waveform buffer)
 
 | Key | Action |
 | --- | --- |
 | `h` / `l` | Step cursor left / right |
-| `H` / `L` | Pan window left / right |
+| `H` / `L` | Pan viewport left / right |
 | `+` / `=` / `-` / `zf` | Zoom in / out / fit full range |
-| `0` / `$` / `g` | Jump to start / end / exact timestamp |
+| `0` / `$` / `g` | Jump to start / end / timestamp |
 | `w` / `b` | Next / previous edge (selected signal) |
 | `W` / `B` / `e` / `E` | Next / prev rising, next / prev falling edge |
-| `j` / `k` / `<Down>` / `<Up>` | Select next / previous signal (synced with cursor & mouse click) |
-| `J` / `K` | Reorder selected signal down / up |
-| `m` | Toggle measurement marker (`Δt`, frequency, clock cycles) |
-| `c` | Pin / unpin selected signal as reference clock |
-| `r` / `f` | Cycle width-compatible format / open format picker (`q16.16`, `be_hex`, `.map`) |
-| `a` / `/` / `d` | Scope Tree picker / live fuzzy search / remove selected signal |
-| `gd` / `s` | Jump to RTL declaration / toggle live RTL extmarks |
-| `R` | Reload waveform from disk (remaps by full name) |
-| `q` | Close waveform split |
+| `?` / `n` / `N` | Condition search in time / next / previous match |
+| `j` / `k` / `J` / `K` | Select / reorder signal |
+| `m` / `c` | Toggle measurement marker / pin reference clock |
+| `r` / `f` | Cycle compatible format / format picker |
+| `a` / `/` / `d` | Scope tree / fuzzy signal search / remove signal |
+| `gd` / `s` | Jump to RTL declaration / toggle RTL extmarks |
+| `R` / `q` | Reload / close |
 
-In linked `.sv`/`.v` buffers: `<leader>wa` watches the wire under cursor, `<leader>wi` opens a hover inspect card, and `<leader>ws` switches the active instance scope. Every keymap is overridable or disableable (`keymaps = { ... = false }`) via `setup()`.
+All keymaps can be overridden or disabled (`false`) in `setup({ keymaps = ... })`.
 
-## Commands
+## Architecture
 
-- `:VimwaveOpen <file.vcd|.fst|.ghw>` / `:VimwaveClose` / `:VimwaveReload`
-- `:VimwaveGoto <timestamp>` / `:VimwaveFormat [hex|udec|sdec|be_hex|q16.16|...]`
-- `:VimwavePicker` / `:VimwaveSearch [query]` / `:VimwaveLoadMap <file.map | dir>`
-- `:VimwaveWatch` / `:VimwaveInspect` / `:VimwaveScope [scope]`
-- `:VimwaveAnnotate` / `:VimwaveAnnotateToggle` / `:VimwaveAnnotateClear`
+```text
+Neovim (Lua) ── NDJSON JSON-RPC 2.0 over stdio ──> vimwave-daemon (Rust, wellen)
+```
 
-## Testing
+The daemon loads only hierarchy and time tables on open, reads signal bodies lazily on demand, buckets transitions server-side into display columns, and uses binary search over `wellen`'s `time_indices()` for edge jumps, clock counting, and k-way event-merge condition search. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for protocol details and invariants.
+
+## Benchmarks
+
+Reproducible via `make bench` (release build, Linux x86_64, medians across repeated steady-state calls):
+
+| Workload | Operation | Median Latency |
+| --- | --- | --- |
+| 100k-cycle / 200k-step VCD | `wave/open` | 4.95 ms |
+| 100k-cycle / 200k-step VCD | `wave/query_window` (4 tracks × 120 cols) | 0.352 ms |
+| 100k-cycle / 200k-step VCD | `wave/measure` (100k rising edges) | 1.27 ms |
+| 100k-cycle / 200k-step VCD | `wave/edge` (midpoint rising edge) | 0.2 µs |
+| 100k-cycle / 200k-step VCD | `wave/find` (`clk==1 && valid==1`) | 1.5 µs |
+| 50k-signal / 506-scope SoC | `wave/open` (header + index) | 43.92 ms |
+| 50k-signal / 506-scope SoC | `wave/scopes` (child list) | 0.010 ms |
+| 50k-signal / 506-scope SoC | `wave/search_signals` (top-25 fuzzy) | 5.04 ms |
+
+## Tests
 
 ```bash
 make test
 ```
 
-Runs:
-1. **Rust unit + safety + scale stress suite (`15` tests):** Verilator FST vs Icarus VCD parity, edge-case torture VCD, settled delta cycles, `u64::MAX`/OOM/corrupt-file recovery, 256-bit & 4-state `.map` + exact `q<I>.<F>` & `be_hex` translators, 100k-cycle pipeline stress, and 50k-signal / 506-scope SoC search stress.
-2. **Stdio JSON-RPC 2.0 robustness suite (`19` checks):** malformed JSON, protocol errors, oversized widths/limits, session preservation, scoped hierarchy, width-filtered translators.
-3. **Headless Neovim UI suite (`237` assertions):** UTF-8 & alignment, `Real`/glitch/`0xAZ`/`vim.NIL`, Surfer `.map`, RTL wire-insertion reload remapping, live RTL extmarks (Verilator + Icarus + dual-lane `order_gate.fst`), async `render_gen` stale-reply discarding, 3,000-signal lazy hierarchy mode, and two-pane live fuzzy picker.
+Runs the Rust unit/stress suite (`cargo test --release`), the stdio JSON-RPC harness (`tests/test_daemon_rpc.py`), and headless Neovim UI tests (`tests/run_ui_tests.lua`).
 
 ## License
 
