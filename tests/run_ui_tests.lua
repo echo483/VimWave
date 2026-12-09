@@ -477,10 +477,10 @@ local m_u0 = get_rtl_extmarks(cnt_buf)
 check(m_u0[2] and m_u0[2].text:find("cnt=0x11", 1, true) ~= nil,
   "top.u0 must render cnt=0x11 at T=5, got: " .. tostring(m_u0[2] and m_u0[2].text))
 
--- Switch via :VimwaveScope top.u1 -> extmarks immediately update to u1's value (0xAA)
+-- Switch via :Wave scope top.u1 -> extmarks immediately update to u1's value (0xAA)
 vim.api.nvim_set_current_win(sv_win)
-vim.cmd("VimwaveScope top.u1")
-check(vim.b[cnt_buf].vimwave_scope == "top.u1", ":VimwaveScope must set vim.b[buf].vimwave_scope")
+vim.cmd("Wave scope top.u1")
+check(vim.b[cnt_buf].vimwave_scope == "top.u1", ":Wave scope must set vim.b[buf].vimwave_scope")
 local m_u1 = get_rtl_extmarks(cnt_buf)
 check(m_u1[2] and m_u1[2].text:find("cnt=0xAA", 1, true) ~= nil,
   "after :VimwaveScope top.u1, extmark must update to cnt=0xAA, got: " .. tostring(m_u1[2] and m_u1[2].text))
@@ -759,6 +759,49 @@ check(#pst2.rows >= 1 and pst2.rows[1].signal.full_name:find("reject_code", 1, t
   "live fuzzy search must show matching reject_code results immediately")
 picker.close()
 
+-- 11. Unified :Wave command + wave/find + workspace save/load + .gtkw import
+vim.cmd("Wave goto 0")
+check(ui.get_session().cursor_t == 0, ":Wave goto 0 must move cursor to 0")
+vim.cmd("Wave find u_bid_lane.s_valid == 1 && u_bid_lane.s_ready == 1")
+local t_match1 = ui.get_session().cursor_t
+check(t_match1 > 0, ":Wave find handshake must advance cursor_t > 0, got " .. tostring(t_match1))
+check(ui.find(nil, "next"), "ui.find(nil, 'next') must repeat last expression")
+local t_match2 = ui.get_session().cursor_t
+check(t_match2 > t_match1, "repeat find next must advance past t_match1")
+check(ui.find(nil, "prev"), "ui.find(nil, 'prev') must jump back")
+check(ui.get_session().cursor_t == t_match1, "repeat find prev must land back on t_match1")
+
+-- Save & load workspace (.vimwave.json)
+local ws_path = vim.fn.tempname() .. ".vimwave.json"
+vim.cmd("Wave save " .. ws_path)
+check(vim.fn.filereadable(ws_path) == 1, ":Wave save must write workspace file")
+ui.goto_time(0)
+vim.cmd("Wave load " .. ws_path)
+check(ui.get_session().cursor_t == t_match1, ":Wave load must restore saved cursor_t")
+
+-- Import GTKWave .gtkw savefile (signals + @24 udec radix flag)
+local gtkw_path = vim.fn.tempname() .. ".gtkw"
+vim.fn.writefile({
+  "[*] GTKWave Analyzer v3.3.118",
+  "[dumpfile] \"order_gate.fst\"",
+  "@28",
+  "TOP.order_gate_top.u_bid_lane.clk",
+  "@24",
+  "TOP.order_gate_top.u_bid_lane.cur_pos[15:0]",
+  "-",
+  "@22",
+  "TOP.order_gate_top.u_bid_lane.m_reject_code[2:0]",
+}, gtkw_path)
+vim.cmd("Wave gtkw " .. gtkw_path)
+local s_gtkw = ui.get_session()
+check(#s_gtkw.watched == 3, ":Wave gtkw must import 3 signals, got " .. tostring(#s_gtkw.watched))
+local cur_pos_id = s_gtkw.watched[2]
+check(s_gtkw.formats[cur_pos_id] == "udec", ":Wave gtkw @24 must map cur_pos to udec format")
+local rej_id = s_gtkw.watched[3]
+check(s_gtkw.formats[rej_id] == "hex", ":Wave gtkw @22 must map m_reject_code to hex format")
+
+os.remove(ws_path)
+os.remove(gtkw_path)
 os.remove(big_vcd)
 os.remove(big_sv)
 os.remove(multi_vcd)

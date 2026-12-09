@@ -9,6 +9,12 @@ M.defaults = {
   async_render = true,
   -- Above this signal count, open() stays lazy (never pulls full flat hierarchy into Lua).
   eager_hierarchy_limit = 2000,
+  -- Auto-reload the waveform when the dump file changes on disk.
+  auto_reload = true,
+  -- Debounce interval (ms) for file-change auto-reload.
+  auto_reload_debounce_ms = 150,
+  -- Auto-load `<waveform>.vimwave.json` on open if present.
+  auto_load_workspace = true,
   -- Window command used to open the waveform view (e.g. "botright 16split", "tabnew", "vsplit").
   split_cmd = "botright 16split",
   -- Column widths for signal name and current-value readout.

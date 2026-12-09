@@ -3,10 +3,61 @@ local rpc = require("vimwave.rpc")
 local render = require("vimwave.render")
 local rtl = require("vimwave.rtl")
 local picker = require("vimwave.picker")
+local workspace = require("vimwave.workspace")
 
 local M = {}
 
 local session = nil
+local fs_watcher = nil
+local reload_timer = nil
+
+local function stop_watcher()
+  if reload_timer then
+    reload_timer:stop()
+    reload_timer:close()
+    reload_timer = nil
+  end
+  if fs_watcher then
+    fs_watcher:stop()
+    fs_watcher:close()
+    fs_watcher = nil
+  end
+end
+
+local function start_watcher(abs_path)
+  stop_watcher()
+  if config.options.auto_reload == false then
+    return
+  end
+  local dir = vim.fn.fnamemodify(abs_path, ":h")
+  local base = vim.fn.fnamemodify(abs_path, ":t")
+  local uv = vim.uv or vim.loop
+  if not uv or not uv.new_fs_event then
+    return
+  end
+  local w = uv.new_fs_event()
+  if not w then
+    return
+  end
+  fs_watcher = w
+  w:start(dir, {}, function(err, fname)
+    if err or not session then
+      return
+    end
+    if fname and fname ~= base then
+      return
+    end
+    if not reload_timer then
+      reload_timer = uv.new_timer()
+    end
+    reload_timer:stop()
+    reload_timer:start(config.options.auto_reload_debounce_ms or 150, 0, vim.schedule_wrap(function()
+      if session and session.meta and session.meta.path == abs_path then
+        M.reload()
+      end
+    end))
+  end)
+end
 
 local function clamp(x, lo, hi)
   if hi < lo then
@@ -439,7 +490,10 @@ function M.find(expr, direction)
   end
   session.last_find_expr = q
   local dir = direction or "next"
-  local fmts = next(session.formats) ~= nil and session.formats or vim.empty_dict()
+  local fmts = vim.empty_dict()
+  for id, fmt in pairs(session.formats) do
+    fmts[tostring(id)] = fmt
+  end
   local err, res = rpc.request_sync("wave/find", {
     expr = q,
     time = session.cursor_t,
@@ -932,11 +986,28 @@ function M.open(path)
   }
 
   rtl.on_session_open(session)
+  start_watcher(abs)
+  if config.options.auto_load_workspace ~= false then
+    workspace.load(session, nil, M, true)
+  end
   M.refresh()
   return true
 end
 
+function M.save_workspace(path)
+  return workspace.save(session, path)
+end
+
+function M.load_workspace(path)
+  return workspace.load(session, path, M, false)
+end
+
+function M.import_gtkw(path)
+  return workspace.import_gtkw(session, path, M)
+end
+
 function M.close()
+  stop_watcher()
   picker.close()
   rtl.on_session_close()
   if session and vim.api.nvim_win_is_valid(session.win) then
