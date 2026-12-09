@@ -34,6 +34,7 @@ return {
 
   resolve_signal_under_cursor = actions.resolve_signal_under_cursor,
   watch_under_cursor = actions.watch_under_cursor,
+  inspect_signal = actions.inspect_signal,
   inspect_under_cursor = actions.inspect_under_cursor,
   set_scope = actions.set_scope,
   goto_definition = actions.goto_definition,

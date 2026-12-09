@@ -49,14 +49,12 @@ function M.watch_under_cursor(buf)
   return sig.full_name, nil
 end
 
---- RTL -> Waveform: opens a floating hover card inspecting the signal under cursor at T.
-function M.inspect_under_cursor(buf)
-  local sig, err = M.resolve_signal_under_cursor(buf)
-  if not sig then
-    vim.notify("[vimwave] " .. err, vim.log.levels.WARN)
-    return nil, err
-  end
+--- Opens a floating multi-radix inspection card for any resolved signal `sig` at T.
+function M.inspect_signal(sig, anchor_buf)
   local session = S.get_session()
+  if not session or not sig then
+    return nil, "no active waveform session or signal"
+  end
   local fmt = (session.formats and session.formats[sig.id]) or "hex"
   local formats = vim.empty_dict()
   formats[tostring(sig.id)] = fmt
@@ -136,7 +134,7 @@ function M.inspect_under_cursor(buf)
     S.state.inspect_win = fwin
     S.state.inspect_buf = fbuf
     vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "BufLeave" }, {
-      buffer = buf or vim.api.nvim_get_current_buf(),
+      buffer = anchor_buf or vim.api.nvim_get_current_buf(),
       once = true,
       callback = function()
         if S.state.inspect_win and vim.api.nvim_win_is_valid(S.state.inspect_win) then
@@ -158,6 +156,16 @@ function M.inspect_under_cursor(buf)
     win = ok_win and fwin or nil,
     buf = fbuf,
   }, nil
+end
+
+--- RTL -> Waveform: opens a floating hover card inspecting the signal under cursor at T.
+function M.inspect_under_cursor(buf)
+  local sig, err = M.resolve_signal_under_cursor(buf)
+  if not sig then
+    vim.notify("[vimwave] " .. err, vim.log.levels.WARN)
+    return nil, err
+  end
+  return M.inspect_signal(sig, buf)
 end
 
 --- Bind or switch the waveform scope for `buf` (:VimwaveScope [scope]).

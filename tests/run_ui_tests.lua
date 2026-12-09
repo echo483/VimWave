@@ -800,6 +800,14 @@ check(s_gtkw.formats[cur_pos_id] == "udec", ":Wave gtkw @24 must map cur_pos to 
 local rej_id = s_gtkw.watched[3]
 check(s_gtkw.formats[rej_id] == "hex", ":Wave gtkw @22 must map m_reject_code to hex format")
 
+-- Waveform-buffer inspect card (`i`) and yank (`y`)
+ui.select_signal(2)
+local icard = ui.inspect_selected()
+check(icard ~= nil and icard.signal.id == cur_pos_id, "inspect_selected must open card for selected track")
+check(icard.lines[1]:find("cur_pos", 1, true) ~= nil, "inspect card header must contain signal name")
+local yanked = ui.yank_selected()
+check(type(yanked) == "string" and #yanked > 0 and vim.fn.getreg('"') == yanked, "yank_selected must populate register")
+
 os.remove(ws_path)
 os.remove(gtkw_path)
 os.remove(big_vcd)

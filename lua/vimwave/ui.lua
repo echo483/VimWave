@@ -634,6 +634,44 @@ function M.search_signal(query)
   picker.open({ mode = "search", query = query })
 end
 
+function M.inspect_selected()
+  if not session or #session.watched == 0 then
+    return nil
+  end
+  local sig_id = session.watched[session.selected_idx]
+  local sig = sig_id and session.by_id[sig_id] or nil
+  if not sig then
+    return nil
+  end
+  return rtl.inspect_signal(sig, session.buf)
+end
+
+function M.yank_selected()
+  if not session or #session.watched == 0 then
+    return nil
+  end
+  local sig_id = session.watched[session.selected_idx]
+  if not sig_id then
+    return nil
+  end
+  local fmt = session.formats[sig_id] or "hex"
+  local fmts = vim.empty_dict()
+  fmts[tostring(sig_id)] = fmt
+  local err, res = rpc.request_sync("wave/value_at", {
+    signal_ids = { sig_id },
+    time = session.cursor_t,
+    formats = fmts,
+  })
+  if err or not res or not res.values or not res.values[1] then
+    return nil
+  end
+  local val = tostring(res.values[1].display or "")
+  vim.fn.setreg('"', val)
+  pcall(vim.fn.setreg, "+", val)
+  vim.notify("[vimwave] yanked " .. val, vim.log.levels.INFO)
+  return val
+end
+
 function M.remove_signal()
   if not session or #session.watched == 0 then
     return
@@ -809,6 +847,8 @@ local function set_keymaps(buf)
   map("find_next", function() M.find(session and session.last_find_expr, "next") end, "Next condition match")
   map("find_prev", function() M.find(session and session.last_find_expr, "prev") end, "Prev condition match")
   map("remove_signal", M.remove_signal, "Remove signal")
+  map("inspect_signal", M.inspect_selected, "Inspect selected signal (full-width hover card)")
+  map("yank_value", M.yank_selected, "Yank full decoded value at T")
   map("goto_definition", function() rtl.goto_definition() end, "Jump to RTL signal declaration")
   map("toggle_rtl", function() rtl.toggle_annotations() end, "Toggle live RTL annotations")
   map("reload", M.reload, "Reload waveform from disk")

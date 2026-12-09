@@ -89,6 +89,7 @@ Everything lives under `:Wave <subcommand>` with tab completion. Passing a wavef
 | `m` / `c` | Toggle measurement marker / pin reference clock |
 | `r` / `f` | Cycle compatible format / format picker |
 | `a` / `/` / `d` | Scope tree / fuzzy signal search / remove signal |
+| `i` / `y` | Full-width multi-radix inspect card / yank value at `T` |
 | `gd` / `s` | Jump to RTL declaration / toggle RTL extmarks |
 | `R` / `q` | Reload / close |
 
