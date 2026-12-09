@@ -89,7 +89,7 @@ impl MappingTranslator {
                 (None, None) => (token, ValueKind::Normal),
             };
 
-            let pattern = parse_mapping_value_to_bits(val_str)?;
+            let pattern = parse_map_bits(val_str)?;
             if pattern.len() > MAX_MAPPING_BITS as usize {
                 return Err(format!(
                     "mapping literal exceeds max width ({MAX_MAPPING_BITS} bits)"
@@ -208,7 +208,7 @@ impl TranslatorRegistry {
     ///
     /// Parameterized `q<I>.<F>` / `uq<I>.<F>` fixed-point formats are accepted dynamically
     /// by `translate()` on any bit-vector without bloating the default `r` cycle list.
-    pub fn list_names_for_width(&self, width: u32) -> Vec<String> {
+    pub fn names_for_width(&self, width: u32) -> Vec<String> {
         let mut names = if width <= 1 {
             vec!["bin".to_string()]
         } else {
@@ -283,7 +283,7 @@ impl TranslatorRegistry {
                 }
             }
             other => {
-                if let Some((signed, frac_bits)) = parse_fixed_point_spec(other) {
+                if let Some((signed, frac_bits)) = parse_q_spec(other) {
                     if kind == ValueKind::Normal {
                         format_fixed_point(&norm, signed, frac_bits)
                     } else {
@@ -418,7 +418,7 @@ fn format_be_hex(bin: &str) -> String {
 /// - Unsigned: `uq<int>.<frac>` or `uq.<frac>` (e.g. `uq16.16`, `uq24.8`)
 ///
 /// Returns `Some((signed, frac_bits))` with `frac_bits <= 120` (exact `u128` fractional arithmetic).
-fn parse_fixed_point_spec(spec: &str) -> Option<(bool, usize)> {
+fn parse_q_spec(spec: &str) -> Option<(bool, usize)> {
     let lower = spec.trim().to_ascii_lowercase();
     let (signed, rest) = if let Some(r) = lower.strip_prefix("uq") {
         (false, r)
@@ -557,7 +557,7 @@ fn parse_kind(s: &str) -> ValueKind {
 
 /// Arbitrary-width mapping literal parser.
 /// Supports 0b (9-state), 0x (arbitrary width + 4/9-state nibbles like 0xAZ), 0o, and decimal.
-fn parse_mapping_value_to_bits(raw: &str) -> Result<String, String> {
+fn parse_map_bits(raw: &str) -> Result<String, String> {
     let clean = raw.replace('_', "").to_ascii_lowercase();
     if let Some(rest) = clean.strip_prefix("0b") {
         if rest.is_empty() || !is_bitstring(rest) {
@@ -660,7 +660,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surfer_mapping_translator_parses_and_decodes() {
+    fn parse_surfer_map() {
         let map_text = r#"
             # UART TX FSM
             Name = UART TX State
@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_width_and_4state_radices() {
+    fn radices_4state() {
         let reg = TranslatorRegistry::new();
         assert_eq!(reg.translate("hex", "1010zzzz", 8).text, "0xAZ");
         assert_eq!(reg.translate("hex", "1010zzzz", 8).kind, ValueKind::HighImp);
@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_brackets_and_supports_256bit_and_4state_hex_mappings() {
+    fn map_256bit_and_4state() {
         // Reversed brackets must return Err, never panic
         assert!(MappingTranslator::parse("bad", "0b01]event[ BAD").is_err());
         // Oversized Bits must return Err, never OOM
@@ -703,7 +703,7 @@ mod tests {
         let wide_lit = "0xDEAD_BEEF_0000_0001_CAFE_BABE_0123_4567_DEAD_BEEF_0000_0001_CAFE_BABE_0123_4567";
         let map_text = format!("Name = WIDE\n{wide_lit} MAGIC256\n0xAZ[highimp] FLOAT_LO\n");
         let wide_map = MappingTranslator::parse("wide", &map_text).unwrap();
-        let bits256 = parse_mapping_value_to_bits(wide_lit).unwrap();
+        let bits256 = parse_map_bits(wide_lit).unwrap();
         assert_eq!(bits256.len(), 256);
         assert_eq!(wide_map.translate(&bits256).text, "MAGIC256");
 
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn quant_fixed_point_be_hex_and_width_filtered_translators() {
+    fn fixed_point_and_be_hex() {
         let mut reg = TranslatorRegistry::new();
         let m2 = MappingTranslator::parse("LANE_STATE", "Name = LANE_STATE\nBits = 2\n0b00 ST_ARMED\n").unwrap();
         let m3 = MappingTranslator::parse("REJECT_CODE", "Name = REJECT_CODE\nBits = 3\n0b001[error] ERR_COLLAR\n").unwrap();
@@ -721,12 +721,12 @@ mod tests {
         reg.register_mapping(m3);
 
         // Width filtering prevents 2-bit LANE_STATE from polluting 16-bit cur_pos or 3-bit reject_code
-        let w2 = reg.list_names_for_width(2);
+        let w2 = reg.names_for_width(2);
         assert!(w2.contains(&"LANE_STATE".to_string()));
         assert!(!w2.contains(&"REJECT_CODE".to_string()));
         assert!(!w2.contains(&"ascii".to_string()));
 
-        let w16 = reg.list_names_for_width(16);
+        let w16 = reg.names_for_width(16);
         assert!(!w16.contains(&"LANE_STATE".to_string()));
         assert!(!w16.contains(&"REJECT_CODE".to_string()));
         assert!(w16.contains(&"be_hex".to_string()));

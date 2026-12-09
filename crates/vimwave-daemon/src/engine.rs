@@ -56,7 +56,7 @@ impl WaveformEngine {
 
     pub fn translators(&self, width: Option<u32>) -> Vec<String> {
         match width {
-            Some(w) => self.translators.list_names_for_width(w),
+            Some(w) => self.translators.names_for_width(w),
             None => self.translators.list_names(),
         }
     }
@@ -328,12 +328,12 @@ impl WaveformEngine {
 
                 // Settled (final delta-cycle) values at idx_start and idx_end in O(1)
                 let start_val = if lo > 0 {
-                    format_signal_value(&data.get_value_at(lo - 1))
+                    fmt_val(&data.get_value_at(lo - 1))
                 } else {
                     "x".to_string()
                 };
                 let end_val = if hi > 0 {
-                    format_signal_value(&data.get_value_at(hi - 1))
+                    fmt_val(&data.get_value_at(hi - 1))
                 } else {
                     "x".to_string()
                 };
@@ -398,7 +398,7 @@ impl WaveformEngine {
                 .get_signal(sref)
                 .ok_or_else(|| format!("signal id {id} not loaded"))?;
             let (bin, changed) = if params.include_changed {
-                let (v, c) = sample_signal_with_changed(sig, tt, idx, params.time);
+                let (v, c) = sample_with_change(sig, tt, idx, params.time);
                 (v, Some(c))
             } else {
                 (sample_signal(sig, idx), None)
@@ -485,9 +485,9 @@ impl WaveformEngine {
                         end_pos += 1;
                     }
                     let t = tt.get(ti as usize).copied().unwrap_or(0);
-                    let cur = format_signal_value(&data.get_value_at(end_pos));
+                    let cur = fmt_val(&data.get_value_at(end_pos));
                     let prev = if pos > 0 {
-                        Some(format_signal_value(&data.get_value_at(pos - 1)))
+                        Some(fmt_val(&data.get_value_at(pos - 1)))
                     } else {
                         None
                     };
@@ -514,9 +514,9 @@ impl WaveformEngine {
                         start_pos -= 1;
                     }
                     let t = tt.get(ti as usize).copied().unwrap_or(0);
-                    let cur = format_signal_value(&data.get_value_at(end_pos));
+                    let cur = fmt_val(&data.get_value_at(end_pos));
                     let prev = if start_pos > 0 {
-                        Some(format_signal_value(&data.get_value_at(start_pos - 1)))
+                        Some(fmt_val(&data.get_value_at(start_pos - 1)))
                     } else {
                         None
                     };
@@ -551,7 +551,7 @@ impl WaveformEngine {
         let t_hi = params.t_a.max(params.t_b);
         let delta_t = t_hi - t_lo;
 
-        let (delta_str, freq_str) = format_duration_and_freq(delta_t, self.timescale);
+        let (delta_str, freq_str) = format_delta(delta_t, self.timescale);
 
         let clock_cycles = if let Some(clk_id) = params.clock_id {
             self.ensure_loaded(&[clk_id])?;
@@ -579,12 +579,12 @@ impl WaveformEngine {
             let data = sig.data();
             let mut rising = 0u64;
             let mut prev_one = if lo > 0 {
-                is_scalar_bit_one_ref(&data.get_value_at(lo - 1))
+                is_bit_one(&data.get_value_at(lo - 1))
             } else {
                 false
             };
             for pos in lo..hi {
-                let cur_one = is_scalar_bit_one_ref(&data.get_value_at(pos));
+                let cur_one = is_bit_one(&data.get_value_at(pos));
                 if cur_one && !prev_one {
                     rising += 1;
                 }
@@ -608,7 +608,7 @@ impl WaveformEngine {
 
 /// O(1), zero-allocation scalar 1-bit high check for high-frequency clock cycle counting.
 #[inline]
-fn is_scalar_bit_one_ref(val: &SignalValueRef<'_>) -> bool {
+fn is_bit_one(val: &SignalValueRef<'_>) -> bool {
     match val {
         SignalValueRef::BitVec(bv) => bv.width() == 1 && bv.get_bit(0).as_ascii() == '1',
         _ => false,
@@ -630,7 +630,7 @@ fn format_timescale(ts: Timescale) -> String {
     format!("{}{unit}", ts.factor)
 }
 
-fn timescale_seconds_per_tick(ts: Timescale) -> Option<f64> {
+fn tick_secs(ts: Timescale) -> Option<f64> {
     let base = match ts.unit {
         TimescaleUnit::ZeptoSeconds => 1e-21,
         TimescaleUnit::AttoSeconds => 1e-18,
@@ -645,8 +645,8 @@ fn timescale_seconds_per_tick(ts: Timescale) -> Option<f64> {
     Some(base * (ts.factor as f64))
 }
 
-fn format_duration_and_freq(delta_t: u64, ts: Option<Timescale>) -> (String, Option<String>) {
-    let Some(secs_per_tick) = ts.and_then(timescale_seconds_per_tick) else {
+fn format_delta(delta_t: u64, ts: Option<Timescale>) -> (String, Option<String>) {
+    let Some(secs_per_tick) = ts.and_then(tick_secs) else {
         return (format!("{delta_t} ticks"), None);
     };
     let secs = (delta_t as f64) * secs_per_tick;
@@ -849,14 +849,14 @@ fn sample_signal(sig: &wellen::Signal, idx: TimeTableIdx) -> String {
     match sig.get_offset(idx) {
         Some(offset) => {
             let last_elem = offset.elements.saturating_sub(1);
-            format_signal_value(&sig.get_value_at(&offset, last_elem))
+            fmt_val(&sig.get_value_at(&offset, last_elem))
         }
         None => "x".to_string(),
     }
 }
 
 /// Returns `(settled_value, changed_at_exact_time)` using a single binary search over `time_indices`.
-fn sample_signal_with_changed(
+fn sample_with_change(
     sig: &wellen::Signal,
     tt: &[u64],
     idx: TimeTableIdx,
@@ -868,7 +868,7 @@ fn sample_signal_with_changed(
         return ("x".to_string(), false);
     }
     let data = sig.data();
-    let cur = format_signal_value(&data.get_value_at(hi - 1));
+    let cur = fmt_val(&data.get_value_at(hi - 1));
     let exact_time_match = tt.get(idx as usize).copied() == Some(time);
     if !exact_time_match || indices[hi - 1] != idx {
         return (cur, false);
@@ -879,7 +879,7 @@ fn sample_signal_with_changed(
         lo -= 1;
     }
     let changed = if lo > 0 {
-        let prev = format_signal_value(&data.get_value_at(lo - 1));
+        let prev = fmt_val(&data.get_value_at(lo - 1));
         cur != prev
     } else {
         // First recorded transition: treat t > tt[0] leaving implicit all-'x' as changed,
@@ -889,7 +889,7 @@ fn sample_signal_with_changed(
     (cur, changed)
 }
 
-fn format_signal_value(val: &SignalValueRef<'_>) -> String {
+fn fmt_val(val: &SignalValueRef<'_>) -> String {
     val.to_string()
 }
 
@@ -910,7 +910,7 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn opens_verilator_uart_fst_and_queries_edges() {
+    fn uart_fst_edges() {
         let fst_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/uart_tx/uart_tx.fst"
@@ -956,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_simulator_parity_verilator_fst_vs_iverilog_vcd() {
+    fn verilator_iverilog_parity() {
         let fst_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/uart_tx/uart_tx.fst"
@@ -1009,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn mapping_translator_and_clock_cycle_measurement() {
+    fn map_and_clock_measure() {
         let fst_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/uart_tx/uart_tx.fst"
@@ -1061,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_vcd_edge_cases_4state_wide_bus_gl_id_real_and_glitch() {
+    fn vcd_edge_cases() {
         let vcd_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/edge_cases/edge_cases.vcd"
@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn safety_overflow_bounds_and_corrupt_file_recovery() {
+    fn overflow_and_corrupt_recovery() {
         let vcd_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/edge_cases/edge_cases.vcd"
@@ -1228,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_100k_cycle_stress_perf_and_accuracy() {
+    fn stress_100k_cycles() {
         // Generate a synthetic 100,000-cycle (200,000-timestep) VCD in scratch dir
         // simulating a quant FPGA order-book pipeline: fast clock, valid strobe, 64-bit seq, 128-bit payload.
         let tmp_dir = std::env::temp_dir();
@@ -1344,7 +1344,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_delta_cycle_semantics() {
+    fn settled_delta_cycles() {
         let tmp_dir = std::env::temp_dir();
         let delta_path = tmp_dir.join("vimwave_delta_cycles.vcd");
         // Signal `sig` has multiple assignments at the exact same timestamp (#0: x -> 0; #10: x -> 1)
@@ -1445,7 +1445,7 @@ mod tests {
     }
 
     #[test]
-    fn scopes_and_scoped_hierarchy_and_radices() {
+    fn scopes_and_radices() {
         let fst_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/uart_tx/uart_tx.fst"
@@ -1508,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_50k_signal_scope_tree_and_fuzzy_search() {
+    fn stress_50k_signals() {
         use std::io::{BufWriter, Write};
         use std::time::Instant;
 

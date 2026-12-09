@@ -188,20 +188,20 @@ fn score_token(leaf: &[u8], full: &[u8], tok: &[u8]) -> Option<i64> {
     }
 
     // 1. Exact leaf match
-    if leaf.len() == tok.len() && eq_ignore_ascii(leaf, tok) {
+    if leaf.len() == tok.len() && eq_ci(leaf, tok) {
         return Some(1000);
     }
     // 2. Leaf prefix match
-    if leaf.len() >= tok.len() && eq_ignore_ascii(&leaf[..tok.len()], tok) {
+    if leaf.len() >= tok.len() && eq_ci(&leaf[..tok.len()], tok) {
         return Some(700 - (leaf.len() - tok.len()).min(100) as i64);
     }
     // 3/4. Leaf contiguous substring (with boundary bonus)
-    if let Some((pos, boundary)) = find_substring_ignore_ascii(leaf, tok) {
+    if let Some((pos, boundary)) = find_substr_ci(leaf, tok) {
         let base = if boundary { 520 } else { 400 };
         return Some(base - (pos.min(60)) as i64);
     }
     // 5/6. Full-path contiguous substring (lets users filter by scope name like `u_bid price`)
-    if let Some((pos, boundary)) = find_substring_ignore_ascii(full, tok) {
+    if let Some((pos, boundary)) = find_substr_ci(full, tok) {
         let base = if boundary { 320 } else { 240 };
         return Some(base - (pos.min(80)) as i64);
     }
@@ -223,14 +223,14 @@ fn score_token(leaf: &[u8], full: &[u8], tok: &[u8]) -> Option<i64> {
 }
 
 #[inline]
-fn eq_ignore_ascii(a: &[u8], b_lower: &[u8]) -> bool {
+fn eq_ci(a: &[u8], b_lower: &[u8]) -> bool {
     a.iter()
         .zip(b_lower.iter())
         .all(|(&x, &y)| x.to_ascii_lowercase() == y)
 }
 
 /// Finds the earliest contiguous match of `needle_lower` in `hay`, preferring a word-boundary hit.
-fn find_substring_ignore_ascii(hay: &[u8], needle_lower: &[u8]) -> Option<(usize, bool)> {
+fn find_substr_ci(hay: &[u8], needle_lower: &[u8]) -> Option<(usize, bool)> {
     let n = needle_lower.len();
     if n == 0 || n > hay.len() {
         return None;
@@ -239,7 +239,7 @@ fn find_substring_ignore_ascii(hay: &[u8], needle_lower: &[u8]) -> Option<(usize
     let mut first_non_boundary: Option<usize> = None;
 
     for i in 0..=(hay.len() - n) {
-        if hay[i].to_ascii_lowercase() == first && eq_ignore_ascii(&hay[i..i + n], needle_lower) {
+        if hay[i].to_ascii_lowercase() == first && eq_ci(&hay[i..i + n], needle_lower) {
             let at_boundary = i == 0 || is_boundary(hay[i - 1]);
             if at_boundary {
                 return Some((i, true));
@@ -304,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn ranks_exact_prefix_boundary_and_fuzzy_tokens_deterministically() {
+    fn fuzzy_ranking_order() {
         let sigs = vec![
             mk_sig(1, "top.u_bid.order_valid_q"),
             mk_sig(2, "top.u_bid.valid"),
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_escaped_gl_identifiers_and_enforces_bounds() {
+    fn escaped_gl_ids_and_bounds() {
         let sigs = vec![
             mk_sig(1, r"tb.\gl_net.cell[0]"),
             mk_sig(2, r"tb.\gl_net.cell[1]"),
