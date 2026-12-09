@@ -18,6 +18,7 @@ M.close = ui.close
 M.reload = ui.reload
 M.flush = ui.flush
 M.goto_time = ui.goto_time
+M.find = ui.find
 M.load_mappings = ui.load_mappings
 M.watch_signal = ui.watch_signal
 M.select_signal = ui.select_signal

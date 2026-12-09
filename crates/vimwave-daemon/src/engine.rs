@@ -7,11 +7,12 @@ use wellen::{
     TimescaleUnit, simple::Waveform,
 };
 
+use crate::find::{BoundClause, build_format_map, find_time, parse_expr, resolve_signal};
 use crate::protocol::{
-    EdgeParams, EdgeResult, HierarchyResult, LoadMappingsResult, MeasureParams, MeasureResult,
-    OpenResult, QueryWindowParams, QueryWindowResult, ScopeInfo, ScopesParams, ScopesResult,
-    SearchSignalsParams, SearchSignalsResult, SignalInfo, SignalSample, TrackWindow,
-    ValueAtParams, ValueAtResult, WindowCell,
+    EdgeParams, EdgeResult, FindParams, FindResult, HierarchyResult, LoadMappingsResult,
+    MeasureParams, MeasureResult, OpenResult, QueryWindowParams, QueryWindowResult, ScopeInfo,
+    ScopesParams, ScopesResult, SearchSignalsParams, SearchSignalsResult, SignalInfo, SignalSample,
+    TrackWindow, ValueAtParams, ValueAtResult, WindowCell,
 };
 use crate::search::{DEFAULT_SEARCH_LIMIT, search_signals};
 use crate::translator::{MappingTranslator, TranslatorRegistry, format_hex};
@@ -602,6 +603,55 @@ impl WaveformEngine {
             delta_str,
             freq_str,
             clock_cycles,
+        })
+    }
+
+    pub fn find(&mut self, params: FindParams) -> Result<FindResult, String> {
+        if self.waveform.is_none() {
+            return Err("no waveform open".to_string());
+        }
+        let parsed = parse_expr(&params.expr)?;
+
+        let mut ids: Vec<u32> = Vec::with_capacity(parsed.len());
+        let mut resolved: Vec<String> = Vec::with_capacity(parsed.len());
+        for clause in &parsed {
+            let info = resolve_signal(&clause.signal_query, &self.signals, &params.preferred_ids)?;
+            ids.push(info.id);
+            resolved.push(info.full_name.clone());
+        }
+
+        self.ensure_loaded(&ids)?;
+        let wf = self.waveform.as_ref().unwrap();
+        let tt = wf.time_table();
+
+        let mut bound: Vec<BoundClause<'_>> = Vec::with_capacity(parsed.len());
+        for (i, clause) in parsed.iter().enumerate() {
+            let id = ids[i];
+            let sref = self.id_to_ref[&id];
+            let info = &self.id_to_info[&id];
+            let sig = wf
+                .get_signal(sref)
+                .ok_or_else(|| format!("signal id {id} not loaded"))?;
+            bound.push(BoundClause {
+                info,
+                sig,
+                pred: &clause.pred,
+                format: build_format_map(&params.formats, id),
+            });
+        }
+
+        let found_time = find_time(
+            &bound,
+            tt,
+            params.time,
+            &params.direction,
+            &self.translators,
+        )?;
+        Ok(FindResult {
+            found: found_time.is_some(),
+            time: found_time,
+            expr: params.expr,
+            resolved,
         })
     }
 }
@@ -1665,5 +1715,86 @@ mod tests {
         );
         assert!(srch_ms < 250.0, "50k fuzzy search too slow: {srch_ms:.2}ms");
         let _ = std::fs::remove_file(&vcd_path);
+    }
+
+    #[test]
+    fn find_conditions_and_x_z() {
+        let fst_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/order_gate/order_gate.fst"
+        );
+        if std::path::Path::new(fst_path).exists() {
+            let mut engine = WaveformEngine::new();
+            engine.open(fst_path).expect("open order_gate.fst");
+
+            // Handshake conjunction (valid && ready) forward then backward
+            let f1 = engine
+                .find(FindParams {
+                    expr: "u_bid_lane.s_valid == 1 && u_bid_lane.s_ready == 1".into(),
+                    time: 0,
+                    direction: "next".into(),
+                    preferred_ids: vec![],
+                    formats: HashMap::new(),
+                })
+                .expect("find handshake");
+            assert!(f1.found);
+            let t1 = f1.time.unwrap();
+
+            let f2 = engine
+                .find(FindParams {
+                    expr: "u_bid_lane.s_valid == 1 && u_bid_lane.s_ready == 1".into(),
+                    time: t1,
+                    direction: "next".into(),
+                    preferred_ids: vec![],
+                    formats: HashMap::new(),
+                })
+                .expect("find next handshake");
+            assert!(f2.found);
+            assert!(f2.time.unwrap() > t1);
+
+            let back = engine
+                .find(FindParams {
+                    expr: "u_bid_lane.s_valid == 1 && u_bid_lane.s_ready == 1".into(),
+                    time: f2.time.unwrap(),
+                    direction: "prev".into(),
+                    preferred_ids: vec![],
+                    formats: HashMap::new(),
+                })
+                .expect("find prev handshake");
+            assert!(back.found);
+            assert_eq!(back.time.unwrap(), t1);
+
+            // Translator label match via auto-loaded .surfer/mappings/*.map
+            let rej = engine
+                .find(FindParams {
+                    expr: "u_bid_lane.m_reject_code == ERR_COLLAR".into(),
+                    time: 0,
+                    direction: "next".into(),
+                    preferred_ids: vec![],
+                    formats: HashMap::new(),
+                })
+                .expect("find ERR_COLLAR");
+            assert!(rej.found, "should find ERR_COLLAR reject via .map");
+        }
+
+        // has_x / has_z on edge_cases.vcd
+        let vcd_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/edge_cases/edge_cases.vcd"
+        );
+        if std::path::Path::new(vcd_path).exists() {
+            let mut engine = WaveformEngine::new();
+            engine.open(vcd_path).expect("open edge_cases.vcd");
+            let hz = engine
+                .find(FindParams {
+                    expr: "has_z(bus8)".into(),
+                    time: 0,
+                    direction: "next".into(),
+                    preferred_ids: vec![],
+                    formats: HashMap::new(),
+                })
+                .expect("find has_z");
+            assert!(hz.found);
+        }
     }
 }

@@ -423,6 +423,42 @@ function M.jump_edge(direction, kind)
   return true
 end
 
+function M.find(expr, direction)
+  if not session then
+    vim.notify("[vimwave] no waveform open", vim.log.levels.WARN)
+    return false
+  end
+  local q = expr or session.last_find_expr
+  if not q or q == "" then
+    vim.ui.input({ prompt = "vimwave find (e.g. valid==1 && ready==1): " }, function(input)
+      if input and input ~= "" then
+        M.find(input, direction or "next")
+      end
+    end)
+    return false
+  end
+  session.last_find_expr = q
+  local dir = direction or "next"
+  local fmts = next(session.formats) ~= nil and session.formats or vim.empty_dict()
+  local err, res = rpc.request_sync("wave/find", {
+    expr = q,
+    time = session.cursor_t,
+    direction = dir,
+    preferred_ids = session.watched,
+    formats = fmts,
+  })
+  if err then
+    vim.notify("[vimwave] find error: " .. err, vim.log.levels.ERROR)
+    return false
+  end
+  if not res or not res.found then
+    vim.notify("[vimwave] no match " .. dir .. " for: " .. q, vim.log.levels.INFO)
+    return false
+  end
+  M.goto_time(res.time)
+  return true
+end
+
 function M.toggle_marker()
   if not session then
     return
@@ -715,6 +751,9 @@ local function set_keymaps(buf)
   map("pick_format", function() M.pick_format() end, "Pick signal format / fixed-point / mapping")
   map("add_signal", M.add_signal, "Open Scope Tree signal picker")
   map("search_signal", function() M.search_signal() end, "Live fuzzy search signals")
+  map("find_condition", function() M.find(nil, "next") end, "Find condition in time")
+  map("find_next", function() M.find(session and session.last_find_expr, "next") end, "Next condition match")
+  map("find_prev", function() M.find(session and session.last_find_expr, "prev") end, "Prev condition match")
   map("remove_signal", M.remove_signal, "Remove signal")
   map("goto_definition", function() rtl.goto_definition() end, "Jump to RTL signal declaration")
   map("toggle_rtl", function() rtl.toggle_annotations() end, "Toggle live RTL annotations")

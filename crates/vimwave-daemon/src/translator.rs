@@ -557,7 +557,7 @@ fn parse_kind(s: &str) -> ValueKind {
 
 /// Arbitrary-width mapping literal parser.
 /// Supports 0b (9-state), 0x (arbitrary width + 4/9-state nibbles like 0xAZ), 0o, and decimal.
-fn parse_map_bits(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_map_bits(raw: &str) -> Result<String, String> {
     let clean = raw.replace('_', "").to_ascii_lowercase();
     if let Some(rest) = clean.strip_prefix("0b") {
         if rest.is_empty() || !is_bitstring(rest) {
@@ -636,7 +636,7 @@ fn decimal_to_bits(dec: &str) -> String {
     }
 }
 
-fn pattern_matches(pattern: &str, value: &str) -> bool {
+pub(crate) fn pattern_matches(pattern: &str, value: &str) -> bool {
     if pattern.len() == value.len() {
         return pattern == value;
     }

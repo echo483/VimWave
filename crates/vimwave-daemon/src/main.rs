@@ -1,4 +1,5 @@
 mod engine;
+mod find;
 mod protocol;
 mod search;
 mod translator;
@@ -10,8 +11,9 @@ use serde_json::{Value, json};
 
 use crate::engine::WaveformEngine;
 use crate::protocol::{
-    EdgeParams, HierarchyParams, LoadMappingsParams, MeasureParams, OpenParams, QueryWindowParams,
-    RpcRequest, RpcResponse, ScopesParams, SearchSignalsParams, TranslatorsParams, ValueAtParams,
+    EdgeParams, FindParams, HierarchyParams, LoadMappingsParams, MeasureParams, OpenParams,
+    QueryWindowParams, RpcRequest, RpcResponse, ScopesParams, SearchSignalsParams,
+    TranslatorsParams, ValueAtParams,
 };
 
 /// Upper bound on a single NDJSON request line (16 MiB) to guard against OOM on malformed streams.
@@ -193,6 +195,10 @@ fn handle_request(
         "wave/measure" => serde_json::from_value::<MeasureParams>(params)
             .map_err(|e| format!("invalid params: {e}"))
             .and_then(|p| engine.measure(p))
+            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
+        "wave/find" => serde_json::from_value::<FindParams>(params)
+            .map_err(|e| format!("invalid params: {e}"))
+            .and_then(|p| engine.find(p))
             .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
         "wave/load_mappings" => serde_json::from_value::<LoadMappingsParams>(params)
             .map_err(|e| format!("invalid params: {e}"))

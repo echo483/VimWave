@@ -201,11 +201,38 @@ def main():
         )
         assert r["result"]["values"][0]["display"].startswith("0x"), r
 
-        # 14. Final liveness ping
-        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 19, "method": "ping", "params": {}}))
+        # 14. Condition search wave/find (valid + error handling)
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 19,
+                    "method": "wave/find",
+                    "params": {"expr": "has_z(bus8)", "time": 0, "direction": "next"},
+                }
+            ),
+        )
+        assert r["result"]["found"] is True and r["result"]["time"] > 0, r
+
+        r = send_and_recv(
+            proc,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "wave/find",
+                    "params": {"expr": "bad_syntax", "time": 0, "direction": "next"},
+                }
+            ),
+        )
+        assert "error" in r, r
+
+        # 15. Final liveness ping
+        r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 21, "method": "ping", "params": {}}))
         assert r["result"]["status"] == "ok", r
 
-        print("PASS: all 19 stdio JSON-RPC robustness checks passed")
+        print("PASS: all 21 stdio JSON-RPC robustness checks passed")
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)

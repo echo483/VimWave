@@ -262,3 +262,27 @@ pub struct LoadMappingsResult {
     pub loaded: Vec<String>,
     pub translators: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct FindParams {
+    pub expr: String,
+    pub time: u64,
+    #[serde(default = "default_find_dir")]
+    pub direction: String, // "next" | "prev"
+    #[serde(default)]
+    pub preferred_ids: Vec<u32>,
+    #[serde(default)]
+    pub formats: HashMap<String, String>,
+}
+
+fn default_find_dir() -> String {
+    "next".to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct FindResult {
+    pub found: bool,
+    pub time: Option<u64>,
+    pub expr: String,
+    pub resolved: Vec<String>,
+}
