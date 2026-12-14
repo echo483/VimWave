@@ -4,6 +4,7 @@ IVERILOG ?= iverilog
 VVP      ?= vvp
 YOSYS    ?= uvx --from yowasp-yosys yowasp-yosys
 
+.DELETE_ON_ERROR:
 .PHONY: all check clean
 all: check
 

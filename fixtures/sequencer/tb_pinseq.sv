@@ -46,6 +46,7 @@ module tb;
     logic [5:0]  p = IDLE;                // pin state being built
 
     task emit(int cycles);      // drive p for `cycles` clocks
+        if (cycles < 1 || cycles > 512) $fatal(1, "hold exceeds 9-bit encoding");
         if (n == 128) $fatal(1, "program exceeds 128 words");
         prog[n] = {1'b0, p, 9'(cycles - 1)};
         n++;
@@ -101,6 +102,17 @@ module tb;
     endtask
 
     // SPI mode 0: sample MOSI on SCLK rise; SCLK must be low at CS edges.
+    // Fixed wire contract, independent of the program's cycle constants.
+    time last_spi, last_i2c;
+    always @(negedge spi_cs_n) last_spi = 0;
+    always @(spi_sclk) if (rst_n && !spi_cs_n) begin
+        if (last_spi != 0 && $time - last_spi != 500ns) fail("SPI half-period");
+        last_spi = $time;
+    end
+    always @(posedge i2c_scl) if (rst_n && busy) begin
+        if (last_i2c != 0 && $time - last_i2c != 10us) fail("I2C period");
+        last_i2c = $time;
+    end
     byte spi_sh; int spi_n = 0;
     always @(posedge spi_sclk) if (!spi_cs_n) begin
         spi_sh = {spi_sh[6:0], spi_mosi};
@@ -130,7 +142,7 @@ module tb;
     end
 
     // UART 8N1: sample mid-bit, timed from the start-bit falling edge.
-    localparam real BIT_NS = UART_BIT * CLK_NS;
+    localparam real BIT_NS = 1000.0; // fixed 1 Mbaud receiver
     always @(negedge uart_tx) if (rst_n && busy) begin : rx
         byte b;
         #(BIT_NS / 2) if (uart_tx !== 0) fail("UART false start");
@@ -161,7 +173,7 @@ module tb;
         compile();
         $display("program: %0d words", n);
         repeat (2) @(posedge clk);
-        rst_n = 1;
+        rst_n <= 1; // release after sampling this edge
         for (int i = 0; i < n; i++) begin
             @(negedge clk); prog_we = 1; prog_addr = 7'(i); prog_data = prog[i];
         end

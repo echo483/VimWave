@@ -72,15 +72,28 @@ For SPI, select SCK with `j`/`k` and press `c` to count rising edges. Select act
 Add a transaction row above the waveform tracks:
 
 ```vim
-:Wave decode spi D0 D1 D3 D2 3       " CLK MOSI CS(active low) [MISO] [mode]
+:Wave decode spi D0 D1 D3 D2 3
 :Wave decode i2c scl sda
-:Wave decode uart TOP.tx_out 115200  " uses the dump timescale or capture sample rate
+:Wave decode uart TOP.tx_out 115200
 :Wave decode off
 ```
 
 `]t`/`[t` jump between decoded events. `]x`/`[x` jump between faults (`!n/8`, `!stop`, `!SCL`, `!cut`). Tab completion lists one-bit signals. Overview columns show `xN` when several bytes start together. Unknown bits remain `??` instead of being guessed. The decoder runs on settled signal changes and is cached in the daemon. A workspace save preserves its arguments.
 
 This is for bus-level checks while editing RTL or reviewing a capture. It is not a full protocol analyzer: SPI is 8-bit MSB-first with active-low CS, UART is 8N1 LSB-first without parity, and I2C reports addresses, data, ACK/NACK and START/STOP. Use sigrok's decoder stack for long protocol chains.
+
+SPI pin order: `CLK MOSI CS [MISO] [mode]`, with mode 0 by default. `A2/02` means MOSI `A2`, MISO `02`. An observed CS assertion establishes byte phase. UART uses the file timescale or sample rate. One decoder is active at a time (500,000 events maximum). Faults describe the sampled trace, not necessarily the physical bus.
+
+### Run the programmable pin example
+
+From the repo root, `make test-sequencer` runs [the SystemVerilog example](fixtures/sequencer/README.md) through Icarus, generic Yosys synthesis and Icarus again, then checks both dumps in headless Neovim. Requires `uvx` to fetch YoWASP, or use `make test-sequencer YOSYS=yosys`. This is zero-delay functional simulation, not timing signoff.
+
+```vim
+:Wave open fixtures/sequencer/gates.vcd
+:Wave decode spi tb.spi_sclk tb.spi_mosi tb.spi_cs_n 0
+```
+
+Press `]t` to inspect `9A` and again for `51`. For a real four-probe mode-3 capture with the mapping above, compare both byte streams against libsigrokdecode using `python3 -B tests/compare_spi.py capture.sr` (requires `sigrok-cli`).
 
 ## Commands
 

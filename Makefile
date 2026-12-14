@@ -22,6 +22,11 @@ test-ui: build fixtures
 
 test: fixtures test-rust test-rpc test-ui
 
+.PHONY: test-sequencer
+test-sequencer: build
+	$(MAKE) -C fixtures/sequencer check
+	nvim --headless --clean -u NONE --cmd "set rtp+=$(CURDIR) columns=140" -l tests/sequencer.lua
+
 clean:
 	cargo clean
 	$(MAKE) -C fixtures/uart_tx clean
