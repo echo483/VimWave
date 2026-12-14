@@ -1,5 +1,9 @@
 # vimwave — System Architecture & Engineering Spec
 
+## Transaction comparison
+
+`wave/compare` compares a transient reference file (expected) with the current waveform (observed). Each uses its own pin names, timebase and decoder. Reuse the active index; never replace the active file, export complete event arrays, compare rendered cells, or silently drop bad bytes. Default alignment is the first decoded event on both sides. Explicit one-based offsets and a positive count select a region. Walk in order until a difference, fault or EOF. Check SPI select grouping, I2C control/address/direction/ACK and UART framing. Timestamps locate evidence, not acceptance thresholds. Return a bounded snapshot; discard it on decoder or active dump changes. Test unequal rates, trigger offsets, complete/empty/truncated streams, identical faults, wrong pin maps, re-framing and zoom independence.
+
 ## Protocol overlay contract
 
 `wave/decode` takes `args` (the tokenized `:Wave decode` arguments), `t_start`, `t_end`, `width`, and `time`. One per-waveform index holds byte intervals in ticks. Changing arguments replaces it; successful open/reload invalidates it. Decode the original settled events, never display buckets. Preserve unknowns and incomplete frames. Window results include overlapping events, previous/next starts and the byte under the cursor. Coalesce dense spans before crossing stdio. Keep signal rows stable. Verify against known wire bytes, sigrok, and simulated RTL vs synthesized pins, not a second rendering of the same decoder.

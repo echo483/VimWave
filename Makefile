@@ -7,6 +7,7 @@ bench: build
 	./target/release/vimwave-daemon --bench
 
 fixtures:
+	cd fixtures/compare && iverilog -g2012 -o burst.vvp burst.sv && vvp burst.vvp
 	$(MAKE) -C fixtures/uart_tx all
 	$(MAKE) -C fixtures/order_gate all
 
@@ -16,6 +17,7 @@ test-rust:
 test-rpc: build fixtures
 	python3 tests/test_daemon_rpc.py
 	python3 -B tests/test_decode.py
+	python3 -B tests/test_compare.py
 
 test-ui: build fixtures
 	nvim --headless --clean -u NONE --cmd "set rtp+=$(CURDIR)" -l tests/run_ui_tests.lua

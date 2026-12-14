@@ -1,4 +1,6 @@
 //! Decode settled signal changes once, independently of zoom and watched rows.
+pub mod compare;
+
 use super::{MAX_WINDOW_WIDTH, WaveformEngine, tick_secs};
 use serde::{Deserialize, Serialize};
 use wellen::{Signal, TimeTableIdx};
@@ -18,6 +20,11 @@ struct Event {
     end: u64,
     label: String,
     error: bool,
+    // CS boundaries are not extra bytes in the navigation index.
+    #[serde(skip)]
+    cs_start: bool,
+    #[serde(skip)]
+    cs_end: bool,
 }
 
 #[derive(Serialize)]
@@ -52,6 +59,8 @@ impl Index {
             end,
             label,
             error,
+            cs_start: false,
+            cs_end: false,
         });
         Ok(())
     }
@@ -86,6 +95,8 @@ impl Index {
                     start: first.start,
                     end: rest[n - 1].end,
                     label: format!("x{n}"),
+                    cs_start: false,
+                    cs_end: false,
                     error: self
                         .faults
                         .get(self.faults.partition_point(|&i| i < hi - rest.len()))
@@ -119,35 +130,49 @@ impl Index {
     }
 }
 
+fn pin_count(args: &[String]) -> Result<usize, String> {
+    let names = match args.first().map(String::as_str) {
+        Some("spi") if (4..=6).contains(&args.len()) => {
+            if args.len() == 6 || (args.len() == 5 && args[4].parse::<i64>().is_err()) {
+                4
+            } else {
+                3
+            }
+        }
+        Some("i2c") if args.len() == 3 => 2,
+        Some("uart") if args.len() == 3 => 1,
+        _ => {
+            return Err("decode spi CLK MOSI CS [MISO] [MODE] | i2c SCL SDA | uart RX BAUD".into());
+        }
+    };
+    Ok(names)
+}
+
 impl WaveformEngine {
     pub fn decode(&mut self, r: Request) -> Result<Window, String> {
         if !(1..=MAX_WINDOW_WIDTH).contains(&r.width) || r.t_start > r.t_end {
             return Err("invalid decode window".into());
         }
+        Ok(self.index(&r.args)?.window(&r))
+    }
+
+    fn index(&mut self, args: &[String]) -> Result<&Index, String> {
+        self.ensure_index(args)?;
+        self.waveform
+            .as_ref()
+            .and_then(|wf| wf.decoded.as_ref())
+            .ok_or_else(|| "missing decoder index".into())
+    }
+
+    fn ensure_index(&mut self, args: &[String]) -> Result<(), String> {
         let wf = self.waveform.as_ref().ok_or("no waveform open")?;
         if let Some(index) = &wf.decoded
-            && index.args == r.args
+            && index.args == args
         {
-            return Ok(index.window(&r));
+            return Ok(());
         }
-        let args = &r.args;
         let protocol = args.first().map(String::as_str);
-        let names = match protocol {
-            Some("spi") if (4..=6).contains(&args.len()) => {
-                if args.len() == 6 || (args.len() == 5 && args[4].parse::<i64>().is_err()) {
-                    4
-                } else {
-                    3
-                }
-            }
-            Some("i2c") if args.len() == 3 => 2,
-            Some("uart") if args.len() == 3 => 1,
-            _ => {
-                return Err(
-                    "decode spi CLK MOSI CS [MISO] [MODE] | i2c SCL SDA | uart RX BAUD".into(),
-                );
-            }
-        };
+        let names = pin_count(args)?;
         let mut ids = Vec::new();
         for name in &args[1..=names] {
             let mut matches = self
@@ -178,7 +203,7 @@ impl WaveformEngine {
             .map(|id| wf.get_signal(self.id_to_ref[id]).ok_or("missing signal"))
             .collect::<Result<_, _>>()?;
         let mut index = Index {
-            args: args.clone(),
+            args: args.to_vec(),
             events: vec![],
             faults: vec![],
         };
@@ -206,9 +231,8 @@ impl WaveformEngine {
                 index.uart(&wf.times, pins[0], period)?;
             }
         }
-        let result = index.window(&r);
         wf.decoded = Some(index);
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -265,15 +289,23 @@ impl Index {
         let (mut n, mut start) = (0, 0);
         // Require a real select assertion; starting mid-transfer has no byte phase.
         let mut active = false;
+        let mut frame = 0;
         for (i, c, s) in changes(pins[0], pins[2]) {
             let t = tt[i as usize];
             if s != Some(false) || c.is_none() {
                 if n > 0 {
                     self.emit(start, t, format!("!{n}/8"), true)?;
                 }
+                if active && self.events.len() > frame {
+                    self.events[frame].cs_start = true;
+                    if s == Some(true) {
+                        self.events.last_mut().unwrap().cs_end = true;
+                    }
+                }
                 n = 0;
                 active = false;
             } else if cs == Some(true) {
+                frame = self.events.len();
                 active = true;
             } else if active && clk == Some(!rising) && c == Some(rising) {
                 if n == 0 {
@@ -300,6 +332,9 @@ impl Index {
         }
         if n > 0 {
             self.emit(start, *tt.last().unwrap(), format!("!{n}/8"), true)?;
+        }
+        if active && self.events.len() > frame {
+            self.events[frame].cs_start = true;
         }
         Ok(())
     }
