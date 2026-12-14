@@ -137,6 +137,10 @@ local hdr_clk_on = get_lines()[1]
 check(hdr_clk_on:find("[1 clk]", 1, true) ~= nil, "pinned clock must show [1 clk]: " .. hdr_clk_on)
 check(hdr_clk_on:find("10.00 ns", 1, true) ~= nil, "delta_t must show 10.00 ns: " .. hdr_clk_on)
 
+ui.zoom_marker()
+check(ui.get_session().t_start == 4 and ui.get_session().t_end == 16, "zm must include both edges")
+ui.zoom_full()
+
 -- Unpin clock -> clock_cycles == nil from JSON null -> MUST OMIT `[N clk]`, NOT print `[0 clk]`!
 ui.toggle_clock()
 check(ui.get_session().clock_id == nil, "clock must be unpinned")

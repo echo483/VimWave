@@ -1,6 +1,6 @@
 # vimwave
 
-A Neovim waveform viewer for VCD, FST, and GHW dumps, backed by a Rust daemon on [`wellen`](https://github.com/ekiwi/wellen).
+A Neovim waveform viewer for sigrok logic captures and VCD, FST, and GHW simulation dumps, backed by a Rust daemon on [`wellen`](https://github.com/ekiwi/wellen).
 
 It is built for the tight edit → simulate → inspect loop inside a terminal (including over SSH/tmux), where switching to GTKWave or Surfer to check 5–15 signals is unnecessary overhead. It does not try to replace a full GUI viewer for 200-signal exploration or analog plots.
 
@@ -51,13 +51,29 @@ nvim --cmd "set rtp+=." fixtures/order_gate/risk_lane.sv \
   -c "Wave open fixtures/order_gate/order_gate.fst"
 ```
 
+## Inspect a logic capture
+
+Open a sigrok or PulseView digital session directly with `:Wave open capture.sr`.
+No conversion, Python, or sigrok installation is needed for viewing. To try it without hardware:
+
+```sh
+sigrok-cli -d demo --config samplerate=1M --channels D0,D3 --samples 1024 -o demo.sr
+nvim --cmd "set rtp+=." -c "Wave open demo.sr"
+```
+
+For SPI, select SCK with `j`/`k` and press `c` to count rising edges. Select active-low CS, then press `e` (fall), `m` (mark), `W` (rise), `zm` (fit interval). Read Δt and the clock count in the header. `zf` restores the full capture. The same marker zoom works on RTL dumps.
+
+- `T` and `g` use zero-based sample indices. The ruler shows the start time and relative offsets. Physical time is computed from the sample rate, not a rounded nanosecond period.
+- `V` is the level at the cursor. `edges` counts both polarities across the visible window, excluding its left endpoint. `▒` means multiple transitions in one column, not necessarily a glitch.
+- Scope: one device, sigrok v2 numbered logic chunks, up to 64 digital probes, 1 GiB uncompressed logic and 32 million level updates including initial states. Analog data and protocol annotations are not imported. For other analyzers, export VCD.
+
 ## Commands
 
 Everything lives under `:Wave <subcommand>` with tab completion. Passing a waveform path directly (`:Wave sim.fst`) is shorthand for `:Wave open`.
 
 | Command | Action |
 | --- | --- |
-| `:Wave open <file>` | Open a `.vcd`, `.fst`, or `.ghw` file |
+| `:Wave open <file>` | Open a `.sr`, `.vcd`, `.fst`, or `.ghw` file |
 | `:Wave close` | Close the waveform split |
 | `:Wave reload` | Reload from disk (remaps watched signals by full name) |
 | `:Wave goto <time>` | Jump cursor to timestamp |
@@ -81,6 +97,7 @@ Everything lives under `:Wave <subcommand>` with tab completion. Passing a wavef
 | `h` / `l` | Step cursor left / right |
 | `H` / `L` | Pan viewport left / right |
 | `+` / `=` / `-` / `zf` | Zoom in / out / fit full range |
+| `zm` | Fit marker and cursor with context on both sides |
 | `0` / `$` / `g` | Jump to start / end / timestamp |
 | `w` / `b` | Next / previous edge (selected signal) |
 | `W` / `B` / `e` / `E` | Next / prev rising, next / prev falling edge |
@@ -101,7 +118,7 @@ All keymaps can be overridden or disabled (`false`) in `setup({ keymaps = ... })
 Neovim (Lua) ── NDJSON JSON-RPC 2.0 over stdio ──> vimwave-daemon (Rust, wellen)
 ```
 
-The daemon loads only hierarchy and time tables on open, reads signal bodies lazily on demand, buckets transitions server-side into display columns, and uses binary search over `wellen`'s `time_indices()` for edge jumps, clock counting, and k-way event-merge condition search. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for protocol details and invariants.
+The daemon streams packed sigrok samples into a sparse wellen index on open. Both paths load individual signals on demand. The engine buckets transitions server-side into display columns, and uses binary search over `wellen`'s `time_indices()` for edge jumps, clock counting, and k-way event-merge condition search. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for protocol details and invariants.
 
 ## Benchmarks
 
@@ -117,6 +134,8 @@ Reproducible via `make bench` (release build, Linux x86_64, medians across repea
 | 50k-signal / 506-scope SoC | `wave/open` (header + index) | 43.92 ms |
 | 50k-signal / 506-scope SoC | `wave/scopes` (child list) | 0.010 ms |
 | 50k-signal / 506-scope SoC | `wave/search_signals` (top-25 fuzzy) | 5.04 ms |
+
+For your own sigrok recordings, run `python3 -B tests/bench_capture.py capture.sr` after `make build`. It measures 11 warm round trips per operation including stdio and Python JSON overhead, excluding Neovim redraw. On a 24 MS/s, four-probe SPI capture (24 million samples, 44,492 indexed timestamps), median open was 31.90 ms and a 120-column query took 0.696 ms on the development host. Dense inputs cost more; this is not a worst-case bound.
 
 ## Tests
 

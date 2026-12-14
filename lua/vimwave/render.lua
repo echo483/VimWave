@@ -73,7 +73,8 @@ local function time_to_col(t, t_start, t_end, wave_cols)
   if t == t_end then
     return wave_cols - 1
   end
-  local col = math.floor(((t - t_start) * wave_cols) / (t_end - t_start))
+  -- Match the daemon's (left, right] transition buckets at exact boundaries.
+  local col = math.ceil(((t - t_start) * wave_cols) / (t_end - t_start)) - 1
   return math.max(0, math.min(wave_cols - 1, col))
 end
 
@@ -210,6 +211,15 @@ local function push_coalesced_cell_hls(highlights, row, start_byte, chars, cell_
   end
 end
 
+local function elapsed(samples, rate)
+  local seconds = samples / rate
+  if seconds == 0 then return "0 s" end
+  if seconds < 1e-6 then return string.format("%.2f ns", seconds * 1e9) end
+  if seconds < 1e-3 then return string.format("%.2f us", seconds * 1e6) end
+  if seconds < 1 then return string.format("%.3f ms", seconds * 1e3) end
+  return string.format("%.6f s", seconds)
+end
+
 --- Renders header, ruler, and all signal tracks into `buf`.
 function M.draw(buf, view)
   M.setup_highlights()
@@ -232,9 +242,13 @@ function M.draw(buf, view)
     view.t_end,
     view.cursor_t
   )
+  local rate = view.meta.sample_rate_hz
+  if rate then
+    hdr1 = string.format(" T=%d (%s) │ %.9g MS/s", view.cursor_t, elapsed(view.cursor_t, rate), rate / 1e6)
+  end
   if view.marker_t ~= nil and view.measure then
     hdr1 = hdr1 .. string.format(" │ M=%d Δt=%s", view.marker_t, view.measure.delta_str)
-    if view.measure.freq_str ~= nil and view.measure.freq_str ~= vim.NIL then
+    if not rate and view.measure.freq_str ~= nil and view.measure.freq_str ~= vim.NIL then
       hdr1 = hdr1 .. string.format(" (%s)", view.measure.freq_str)
     end
     if view.measure.clock_cycles ~= nil and view.measure.clock_cycles ~= vim.NIL then
@@ -242,7 +256,9 @@ function M.draw(buf, view)
     end
   end
   local sel_track = view.tracks and view.tracks[view.selected_idx]
-  if sel_track then
+  if rate then
+    hdr1 = hdr1 .. string.format(" │ #%d..%d │ %s", view.t_start, view.t_end, fname)
+  elseif sel_track then
     hdr1 = hdr1 .. string.format(" │ fmt=%s", sel_track.format or "hex")
   end
   table.insert(lines, hdr1)
@@ -250,6 +266,11 @@ function M.draw(buf, view)
 
   -- Header line 2: keymap bar
   local hdr2 = " h/l:step H/L:pan +/-:zoom zf:fit 0/$/g:goto w/b:edge m:mark c:clk r/f:fmt a:tree /:find d:del gd:rtl s:ext R:reload q:quit"
+  if rate then
+    hdr2 = " w/b:edge e/W:fall/rise m:mark zm:fit marks zf:all c:clock +/-:zoom g:sample q:quit"
+  else
+    hdr2 = hdr2:gsub("zf:fit", "zf:all zm:marks")
+  end
   table.insert(lines, hdr2)
   table.insert(highlights, { 1, 0, #hdr2, "Comment" })
 
@@ -261,6 +282,28 @@ function M.draw(buf, view)
   end
   local cursor_col = time_to_col(view.cursor_t, view.t_start, view.t_end, wave_cols)
   local marker_col = view.marker_t and time_to_col(view.marker_t, view.t_start, view.t_end, wave_cols) or nil
+  if rate then
+    ruler_prefix = pad_right("Probe", label_w) .. " " .. pad_right(val_w >= 10 and "V    edges" or "V", val_w) .. "│"
+    local span = view.t_end - view.t_start
+    local divisions = math.min(4, math.floor(wave_cols / 16), span)
+    for i = 0, divisions - 1 do
+      local offset = math.floor(i * span / divisions)
+      local col = time_to_col(view.t_start + offset, view.t_start, view.t_end, wave_cols)
+      local label = i == 0 and elapsed(view.t_start, rate) or "+" .. elapsed(offset, rate)
+      local last = math.floor((i + 1) * wave_cols / divisions) - 1
+      local start = col + 1
+      -- Don't let M or the cursor overwrite digits in a time label.
+      local marks = { marker_col or -1, cursor_col or -1 }
+      table.sort(marks)
+      for _, mark in ipairs(marks) do
+        if mark >= start and mark < start + #label then start = mark + 2 end
+      end
+      ruler_chars[col + 1] = "┬"
+      if start + #label <= last then
+        for j = 1, #label do ruler_chars[start + j] = label:sub(j, j) end
+      end
+    end
+  end
   if marker_col ~= nil then
     ruler_chars[marker_col + 1] = "M"
   end
@@ -332,6 +375,11 @@ function M.draw(buf, view)
 
     local sample = val_by_id[track.id]
     local val_str = sample and sample.display or ""
+    if rate and val_w >= 10 then
+      local edges = 0
+      for _, cell in ipairs(track.cells) do edges = edges + cell.transitions end
+      val_str = string.format("%s %8d", sample and sample.bin or "?", edges)
+    end
     local val_col = pad_right(val_str, val_w)
 
     local chars, cell_hls

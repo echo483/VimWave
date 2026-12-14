@@ -46,7 +46,7 @@ local function dispatch(args)
 
   if sub == "open" then
     if rest == "" then
-      vim.notify("[vimwave] usage: :Wave open <file.vcd|.fst|.ghw>", vim.log.levels.ERROR)
+      vim.notify("[vimwave] usage: :Wave open <file.vcd|.fst|.ghw|.sr>", vim.log.levels.ERROR)
       return
     end
     vw.open(rest)
@@ -101,7 +101,7 @@ local function dispatch(args)
       return
     end
     vw.import_gtkw(rest)
-  elseif vim.fn.filereadable(vim.fn.expand(raw)) == 1 or raw:match("%.fst$") or raw:match("%.vcd$") or raw:match("%.ghw$") then
+  elseif vim.fn.filereadable(vim.fn.expand(raw)) == 1 or raw:match("%.fst$") or raw:match("%.vcd$") or raw:match("%.ghw$") or raw:match("%.sr$") then
     -- Shorthand: `:Wave path/to/sim.fst`
     vw.open(raw)
   else

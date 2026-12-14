@@ -47,6 +47,7 @@ M.defaults = {
     zoom_in_alt = "=",
     zoom_out = "-",
     zoom_full = "zf",
+    zoom_marker = "zm",
     jump_start = "0",
     jump_end = "$",
     jump_time = "g",

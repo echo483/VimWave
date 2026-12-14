@@ -66,6 +66,20 @@ local function clamp(x, lo, hi)
   return math.max(lo, math.min(hi, x))
 end
 
+local function widths(cur)
+  local label, value = config.options.label_width or 20, config.options.val_width or 14
+  if cur.meta.sample_rate_hz then
+    -- Digital probes are scalar. Give the space back to the time axis.
+    local widest = 6
+    for _, id in ipairs(cur.watched) do
+      local sig = cur.by_id[id]
+      if sig then widest = math.max(widest, 2 + vim.fn.strdisplaywidth(sig.name)) end
+    end
+    return math.min(label, widest), math.min(value, 10)
+  end
+  return label, value
+end
+
 local function compute_wave_cols(win, label_w, val_w)
   local w = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or 100
   return math.max(16, w - (label_w + 1 + val_w + 2))
@@ -170,8 +184,7 @@ function M.refresh(opts)
   cur.render_gen = (cur.render_gen or 0) + 1
   local gen = cur.render_gen
 
-  local label_w = config.options.label_width or 20
-  local val_w = config.options.val_width or 14
+  local label_w, val_w = widths(session)
   local wave_cols = compute_wave_cols(cur.win, label_w, val_w)
   cur.last_wave_cols = wave_cols
 
@@ -382,8 +395,7 @@ local function step_cursor(dir)
   if not session then
     return
   end
-  local label_w = config.options.label_width or 20
-  local val_w = config.options.val_width or 14
+  local label_w, val_w = widths(session)
   local span = math.max(1, session.t_end - session.t_start)
   local wave_cols = compute_wave_cols(session.win, label_w, val_w)
   local step = math.max(1, math.floor(span / wave_cols))
@@ -441,6 +453,20 @@ end
 
 function M.zoom(factor)
   zoom(factor)
+end
+
+function M.zoom_marker()
+  if not session then return end
+  local a, b = session.marker_t, session.cursor_t
+  if not a or a == b then
+    vim.notify("[vimwave] mark one edge with m, then move to another edge")
+    return
+  end
+  -- Include both boundary transitions, even for a one-sample pulse.
+  local pad = math.max(1, math.floor(math.abs(b - a) / 16))
+  session.t_start = math.max(session.meta.time_min, math.min(a, b) - pad)
+  session.t_end = math.min(session.meta.time_max, math.max(a, b) + pad)
+  M.refresh()
 end
 
 function M.zoom_full()
@@ -818,6 +844,7 @@ local function set_keymaps(buf)
   map("zoom_in_alt", function() zoom(0.5) end, "Zoom in")
   map("zoom_out", function() zoom(2.0) end, "Zoom out")
   map("zoom_full", M.zoom_full, "Zoom full")
+  map("zoom_marker", M.zoom_marker, "Fit marker to cursor")
   map("jump_start", function()
     if session then M.goto_time(session.meta.time_min) end
   end, "Jump to waveform start")
@@ -879,8 +906,7 @@ local function set_keymaps(buf)
       session.selected_idx = pos.line - 3
       changed = true
     end
-    local label_w = config.options.label_width or 20
-    local val_w = config.options.val_width or 14
+    local label_w, val_w = widths(session)
     local wave_start = label_w + 1 + val_w + 2 -- 1-indexed screen col after `│`
     local wave_cols = session.last_wave_cols or compute_wave_cols(session.win, label_w, val_w)
     if pos.wincol >= wave_start and wave_cols > 0 then
@@ -994,8 +1020,7 @@ function M.open(path)
         if not session or not vim.api.nvim_win_is_valid(session.win) then
           return
         end
-        local lw = config.options.label_width or 20
-        local vw = config.options.val_width or 14
+        local lw, vw = widths(session)
         local new_cols = compute_wave_cols(session.win, lw, vw)
         if new_cols ~= session.last_wave_cols then
           M.refresh()
