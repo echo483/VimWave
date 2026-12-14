@@ -51,6 +51,7 @@ M.defaults = {
     jump_start = "0",
     jump_end = "$",
     jump_time = "g",
+    focus_difference = "]d",
     next_transaction = "]t",
     prev_transaction = "[t",
     next_fault = "]x",

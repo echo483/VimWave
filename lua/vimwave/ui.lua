@@ -219,6 +219,7 @@ function M.refresh(opts)
       return
     end
     if decode_err then
+      cur.comparison, cur.compare_params = nil, nil
       cur.decoder = nil
       vim.notify("[vimwave] " .. decode_err, vim.log.levels.ERROR)
     end
@@ -226,6 +227,7 @@ function M.refresh(opts)
     local layout = render.draw(cur.buf, {
       decoded = decoded,
       decoder = cur.decoder,
+      comparison = cur.comparison,
       meta = cur.meta,
       t_start = t_start,
       t_end = t_end,
@@ -344,9 +346,54 @@ function M.decode(args)
   if args == "" then
     return vim.notify("[vimwave] decode spi CLK MOSI CS [MISO] [MODE] | i2c SCL SDA | uart RX BAUD | off")
   end
+  session.comparison, session.compare_params = nil, nil
   session.decoder = args ~= "off" and vim.split(args, "%s+") or nil
   session.decoded = nil
   M.refresh()
+end
+
+function M.focus_difference()
+  local cur = session
+  if not cur or not cur.comparison then return vim.notify("[vimwave] run :Wave compare first") end
+  local e = cur.comparison.observed.event
+  if not e then return M.goto_time(cur.meta.time_max) end
+  local length = math.max(1, e["end"] - e.start)
+  if length > 1 then
+    cur.t_start = math.max(cur.meta.time_min, e.start - length)
+    cur.t_end = math.min(cur.meta.time_max, e["end"] + length)
+  end
+  M.goto_time(e.start)
+end
+
+function M.compare(words)
+  local cur = session
+  if not cur then return vim.notify("[vimwave] open the observed waveform first") end
+  if words[1] == "off" then
+    cur.comparison, cur.compare_params = nil, nil
+    return M.refresh()
+  end
+  if not cur.decoder then return vim.notify("[vimwave] run :Wave decode on the observed waveform first") end
+  local params, err = cur.compare_params, nil
+  if #words > 0 or not params then
+    params, err = require("vimwave.compare").parse(words, cur.decoder)
+  end
+  if err then return vim.notify("[vimwave] " .. err, vim.log.levels.WARN) end
+  -- Ignore late results after reload, decoder replacement, or another comparison.
+  local meta, decoder = cur.meta, cur.decoder
+  cur.comparison, cur.compare_params = nil, params
+  M.refresh()
+  local generation = (cur.compare_gen or 0) + 1
+  cur.compare_gen = generation
+  local failure, result = rpc.request_sync("wave/compare", params)
+  if cur ~= session or cur.meta ~= meta or cur.decoder ~= decoder or cur.compare_gen ~= generation
+    or cur.compare_params ~= params then return end
+  if failure then return vim.notify("[vimwave] " .. failure, vim.log.levels.WARN) end
+  local from = params.from or { 1, 1 }
+  result.path = params.path
+  result.scope = string.format("%d:%d %s", from[1], from[2], params.count and ("limit " .. params.count) or "to EOF")
+  cur.comparison = result
+  if result.status == "match" or result.status == "empty" then M.refresh() else M.focus_difference() end
+  return result
 end
 
 function M.transaction(direction)
@@ -824,6 +871,7 @@ function M.reload()
   end
   local new_clock_id = old_clock_name and by_name[old_clock_name] and by_name[old_clock_name].id or nil
 
+  session.comparison = nil
   session.meta = meta
   session.hierarchy_loaded = hierarchy_loaded
   session.tree_children = nil
@@ -903,6 +951,7 @@ local function set_keymaps(buf)
       if t then M.goto_time(t) end
     end)
   end, "Jump to timestamp")
+  map("focus_difference", M.focus_difference, "Focus comparison evidence")
   map("next_transaction", function() M.transaction("next") end, "Next transaction")
   map("prev_transaction", function() M.transaction("prev") end, "Previous transaction")
   map("next_fault", function() M.transaction("next_error") end, "Next decode fault")
@@ -976,6 +1025,7 @@ local function set_keymaps(buf)
 end
 
 function M.open(path)
+  path = path:gsub("^~/", vim.fn.expand("~") .. "/")
   local abs = vim.fn.fnamemodify(path, ":p")
   local err, meta = rpc.request_sync("wave/open", { path = abs })
   if err then

@@ -822,6 +822,26 @@ check(ui.get_session().header_lines == 4 and get_lines()[3]:find("^%s+──"), 
 ui.save_workspace(ws_path)
 vim.cmd("Wave decode off")
 check(ui.load_workspace(ws_path) and ui.get_session().decoder[1] == "uart", "workspace restores decoder")
+-- Same byte sequence in two independent simulations with different tick counts.
+local ref_path = vim.fn.tempname() .. " uart.vcd"
+vim.fn.writefile(vim.fn.readfile(root .. "/fixtures/uart_tx/uart_tx_iverilog.vcd"), ref_path)
+local compare = "Wave compare " .. vim.fn.fnameescape(ref_path) .. " uart tb_uart_tx.tx_out 125000000"
+vim.cmd(compare)
+check(get_lines()[3]:find("MATCH", 1, true) and ui.get_session().comparison.matched == 2, "match across timescales")
+vim.cmd(compare .. " --from 2:1 --count 1")
+local diff = get_lines()
+check(diff[3]:find("VALUE DIFF", 1, true) and diff[4]:find("[53]", 1, true) and diff[5]:find("[4A]", 1, true), "compare both values")
+check(ui.get_session().cursor_t == 15 and ui.get_session().header_lines == 7, "jump to first difference")
+vim.cmd("normal ]t")
+check(ui.get_session().cursor_t == 105, "transaction navigation survives comparison")
+vim.cmd("normal ]d")
+check(ui.get_session().cursor_t == 15, "refocus observed divergence")
+check(ui.reload() and ui.get_session().comparison == nil, "invalidate stale result on reload")
+vim.cmd("Wave compare")
+check(get_lines()[3]:find("VALUE DIFF", 1, true), "rerun comparison")
+vim.cmd("Wave compare off")
+check(ui.get_session().header_lines == 4 and ui.get_session().decoder[1] == "uart", "clear comparison only")
+os.remove(ref_path)
 pcall(vim.cmd, "Wave decode i2c TOP.tx_out TOP.tx_out")
 check(ui.get_session().decoder == nil, "rejected decoder must clear")
 

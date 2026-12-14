@@ -31,6 +31,11 @@ for _, stage in ipairs({ "rtl", "gates" }) do
       local row = vim.api.nvim_buf_get_lines(s.buf, 3, 4, false)[1]
       assert(row:find(e.label, 1, true), row)
     end
+    if stage == "gates" then
+      vim.cmd("Wave compare fixtures/sequencer/rtl.vcd")
+      assert(ui.flush() and s.comparison.status == "match" and s.comparison.matched == #case[2])
+      vim.cmd("Wave compare off")
+    end
     print("PASS " .. stage .. " " .. case[1])
   end
 end

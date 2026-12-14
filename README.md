@@ -84,6 +84,24 @@ This is for bus-level checks while editing RTL or reviewing a capture. It is not
 
 SPI pin order: `CLK MOSI CS [MISO] [mode]`, with mode 0 by default. `A2/02` means MOSI `A2`, MISO `02`. An observed CS assertion establishes byte phase. UART uses the file timescale or sample rate. One decoder is active at a time (500,000 events maximum). Faults describe the sampled trace, not necessarily the physical bus.
 
+## Compare measured traffic with simulation
+
+Open the **observed** trace and decode it normally. `:Wave compare` reads a separate **expected** trace without replacing the active waveform. Run `make fixtures build` first to generate the included one-burst SystemVerilog reference. Example for a mode-3 IMU read (D0 clock, D1 MOSI, D3 active-low select):
+
+```vim
+:Wave open capture.sr
+:Wave decode spi D0 D1 D3 3
+:Wave compare fixtures/compare/burst.vcd spi sck mosi cs_n 3 --count 13
+```
+
+The reference sends `A2` then twelve `00` bytes. This checks MOSI and CS grouping, **not** changing sensor replies. To check both directions, specify MISO on both sides. To generate multiple bursts, run e.g. `vvp fixtures/compare/burst.vvp +frames=201 +vcd=fixtures/compare/dma.vcd` and compare to that file without `--count`. The frame count is a test input, not a rate measurement.
+
+- Syntax: `:Wave compare <path> [reference decoder and pins] [--from E:O] [--count N]`. Omit the decoder to reuse the active mapping. Use the same protocol and data-line count. File paths accept escaped spaces.
+- By default compare from event 1 to EOF on **both** sides. `--from 1:14` starts the reference at event 1 and the observed stream at 14. `--count 13` requires exactly 13 comparisons and ignores later events. There is no automatic skipping or resynchronization. Pick corresponding anchors yourself if the trigger missed initial traffic.
+- Comparison uses event order, not time equality. SPI checks byte values and CS grouping, I²C includes START/restart/STOP, address, direction and ACK/NACK, UART checks 8N1 bytes. Each I²C control token counts as an event. Missing or extra tails, decoder faults, and empty streams cannot pass. Only decoded traffic is covered; idle time, ignored preambles, unsampled glitches and setup/hold are outside this check.
+- On a difference, the view focuses the observed event (EOF if missing). Brackets mark the failing pair; adjacent labels give context. Each side shows its own tick range and scale. `]d` returns to that evidence or the last verified event on success. `]t` and `[t` still navigate the observed trace.
+- The result is a snapshot. Run `:Wave compare` again to reread the reference; `:Wave compare off` clears just the comparison. Reloading the active file clears the verdict. Changing decoder or workspace also clears the reference mapping.
+
 ### Run the programmable pin example
 
 From the repo root, `make test-sequencer` runs [the SystemVerilog example](fixtures/sequencer/README.md) through Icarus, generic Yosys synthesis and Icarus again, then checks both dumps in headless Neovim. Requires `uvx` to fetch YoWASP, or use `make test-sequencer YOSYS=yosys`. This is zero-delay functional simulation, not timing signoff.
@@ -105,6 +123,7 @@ Everything lives under `:Wave <subcommand>` with tab completion. Passing a wavef
 | `:Wave close` | Close the waveform split |
 | `:Wave reload` | Reload from disk (remaps watched signals by full name) |
 | `:Wave goto <time>` | Jump cursor to timestamp |
+| `:Wave compare <file> [decoder…]` | Locate the first transaction difference against a reference |
 | `:Wave decode <protocol> <signals>` | Decode SPI, I2C, or UART transactions |
 | `:Wave find <expr>` | Find next timestamp matching condition (`a==1 && b!=0`, `has_x(s)`, `has_z(s)`) |
 | `:Wave format [fmt]` | Set or pick format for selected signal (`hex`, `udec`, `sdec`, `be_hex`, `q16.16`, `.map`) |

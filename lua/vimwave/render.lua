@@ -312,7 +312,15 @@ function M.draw(buf, view)
   table.insert(lines, hdr2)
   table.insert(highlights, { 1, 0, #hdr2, "Comment" })
 
-  -- Header line 3: time ruler
+  if view.comparison then
+    local rows, color = require("vimwave.compare").rows(view.comparison)
+    for i, row in ipairs(rows) do
+      table.insert(highlights, { #lines, 0, #row, i == 1 and color or "VimwaveLabel" })
+      table.insert(lines, row)
+    end
+  end
+
+  -- Time ruler
   local ruler_prefix = string.rep(" ", prefix_w)
   local ruler_chars = {}
   for c = 1, wave_cols do

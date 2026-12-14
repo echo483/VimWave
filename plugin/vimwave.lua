@@ -10,6 +10,7 @@ local SUBCOMMANDS = {
   "goto",
   "find",
   "decode",
+  "compare",
   "format",
   "pick",
   "search",
@@ -31,12 +32,12 @@ local FILE_SUBS = {
   gtkw = true,
 }
 
-local function dispatch(args)
+local function dispatch(args, words)
   local vw = require("vimwave")
   local raw = vim.trim(args or "")
   if raw == "" then
     vim.notify(
-      "[vimwave] usage: :Wave <open|close|reload|goto|find|decode|format|pick|search|map|watch|inspect|scope|annotate|save|load|gtkw> [args]",
+      "[vimwave] usage: :Wave <open|close|reload|goto|find|decode|compare|format|pick|search|map|watch|inspect|scope|annotate|save|load|gtkw> [args]",
       vim.log.levels.INFO
     )
     return
@@ -62,6 +63,8 @@ local function dispatch(args)
       return
     end
     vw.goto_time(t)
+  elseif sub == "compare" then
+    require("vimwave.ui").compare(vim.list_slice(words, 2))
   elseif sub == "decode" then
     require("vimwave.ui").decode(rest)
   elseif sub == "find" then
@@ -129,7 +132,13 @@ local function complete(arg_lead, cmd_line)
   end
 
   local sub = parts[2]
-  if sub == "decode" then
+  if sub == "compare" then
+    if n == 2 or (n == 3 and not ends_space) then
+      return vim.fn.getcompletion(arg_lead, "file")
+    end
+    return vim.tbl_filter(function(item) return vim.startswith(item, arg_lead) end,
+      { "spi", "i2c", "uart", "--from", "--count" })
+  elseif sub == "decode" then
     local opts = { "spi", "i2c", "uart", "off" }
     if n > 3 or (n == 3 and ends_space) then
       opts = {}
@@ -166,7 +175,7 @@ local function complete(arg_lead, cmd_line)
 end
 
 vim.api.nvim_create_user_command("Wave", function(opts)
-  dispatch(opts.args)
+  dispatch(opts.args, opts.fargs)
 end, {
   nargs = "*",
   complete = complete,

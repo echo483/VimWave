@@ -122,6 +122,7 @@ function M.load(session, path, ui, silent)
     session.selected_idx = 1
   end
 
+  session.comparison, session.compare_params = nil, nil
   session.decoder = nil
   if type(data.decoder) == "table" and vim.islist(data.decoder) and type(data.decoder[1]) == "string" then
     session.decoder = data.decoder
