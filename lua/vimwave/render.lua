@@ -220,6 +220,39 @@ local function elapsed(samples, rate)
   return string.format("%.6f s", seconds)
 end
 
+-- A label is never partly printed: a clipped hex value could look like a different byte.
+local function transactions(view, prefix_w, lines, highlights, cursor, marker)
+  local decoded = view.decoded
+  local name = view.decoder[1]:upper()
+  local current = decoded.current and decoded.current.label or "-"
+  local prefix = pad_right(" " .. name .. "  " .. current, prefix_w - 1) .. "│"
+  local chars, groups = {}, {}
+  for i = 1, view.wave_cols do chars[i], groups[i] = " ", "Comment" end
+  local function col(t)
+    t = math.max(view.t_start, math.min(t, view.t_end))
+    return 1 + time_to_col(t, view.t_start, view.t_end, view.wave_cols)
+  end
+  for i, event in ipairs(decoded.events) do
+    local first, last = col(event.start), col(event["end"])
+    local following = decoded.events[i + 1]
+    if following then last = math.min(last, col(following.start) - 1) end
+    local group = event.error and "VimwaveError" or "VimwaveEvent"
+    local label = event.label
+    local width = last - first + 1
+    local offset = first + math.floor((width - #label) / 2)
+    for j = first, last do chars[j], groups[j] = "─", group end
+    if #label <= width then
+      for j = 1, #label do chars[offset + j - 1] = label:sub(j, j) end
+    elseif width > 0 then
+      chars[first] = event.error and "!" or "◆"
+    end
+  end
+  local row = #lines
+  table.insert(lines, prefix .. table.concat(chars))
+  table.insert(highlights, { row, 0, #prefix, decoded.current and decoded.current.error and "VimwaveError" or "VimwaveLabel" })
+  push_coalesced_cell_hls(highlights, row, #prefix, chars, groups, cursor, marker)
+end
+
 --- Renders header, ruler, and all signal tracks into `buf`.
 function M.draw(buf, view)
   M.setup_highlights()
@@ -271,6 +304,11 @@ function M.draw(buf, view)
   else
     hdr2 = hdr2:gsub("zf:fit", "zf:all zm:marks")
   end
+  if view.decoded then
+    local d = view.decoded
+    hdr2 = string.format(" %d/%d events  %d faults │ [t ]t:event  [x ]x:fault │ %s",
+      d.visible, d.total, d.errors, table.concat(view.decoder, " "))
+  end
   table.insert(lines, hdr2)
   table.insert(highlights, { 1, 0, #hdr2, "Comment" })
 
@@ -312,6 +350,7 @@ function M.draw(buf, view)
   end
   table.insert(lines, ruler_prefix .. table.concat(ruler_chars))
 
+  if view.decoded then transactions(view, prefix_w, lines, highlights, cursor_col, marker_col) end
   local header_lines = #lines
 
   local val_by_id = {}

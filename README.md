@@ -67,6 +67,21 @@ For SPI, select SCK with `j`/`k` and press `c` to count rising edges. Select act
 - `V` is the level at the cursor. `edges` counts both polarities across the visible window, excluding its left endpoint. `▒` means multiple transitions in one column, not necessarily a glitch.
 - Scope: one device, sigrok v2 numbered logic chunks, up to 64 digital probes, 1 GiB uncompressed logic and 32 million level updates including initial states. Analog data and protocol annotations are not imported. For other analyzers, export VCD.
 
+## Decode SPI, I2C and UART
+
+Add a transaction row above the waveform tracks:
+
+```vim
+:Wave decode spi D0 D1 D3 D2 3       " CLK MOSI CS(active low) [MISO] [mode]
+:Wave decode i2c scl sda
+:Wave decode uart TOP.tx_out 115200  " uses the dump timescale or capture sample rate
+:Wave decode off
+```
+
+`]t`/`[t` jump between decoded events. `]x`/`[x` jump between faults (`!n/8`, `!stop`, `!SCL`, `!cut`). Tab completion lists one-bit signals. Overview columns show `xN` when several bytes start together. Unknown bits remain `??` instead of being guessed. The decoder runs on settled signal changes and is cached in the daemon. A workspace save preserves its arguments.
+
+This is for bus-level checks while editing RTL or reviewing a capture. It is not a full protocol analyzer: SPI is 8-bit MSB-first with active-low CS, UART is 8N1 LSB-first without parity, and I2C reports addresses, data, ACK/NACK and START/STOP. Use sigrok's decoder stack for long protocol chains.
+
 ## Commands
 
 Everything lives under `:Wave <subcommand>` with tab completion. Passing a waveform path directly (`:Wave sim.fst`) is shorthand for `:Wave open`.
@@ -77,6 +92,7 @@ Everything lives under `:Wave <subcommand>` with tab completion. Passing a wavef
 | `:Wave close` | Close the waveform split |
 | `:Wave reload` | Reload from disk (remaps watched signals by full name) |
 | `:Wave goto <time>` | Jump cursor to timestamp |
+| `:Wave decode <protocol> <signals>` | Decode SPI, I2C, or UART transactions |
 | `:Wave find <expr>` | Find next timestamp matching condition (`a==1 && b!=0`, `has_x(s)`, `has_z(s)`) |
 | `:Wave format [fmt]` | Set or pick format for selected signal (`hex`, `udec`, `sdec`, `be_hex`, `q16.16`, `.map`) |
 | `:Wave pick` | Open hierarchical scope tree picker |
@@ -97,6 +113,7 @@ Everything lives under `:Wave <subcommand>` with tab completion. Passing a wavef
 | `h` / `l` | Step cursor left / right |
 | `H` / `L` | Pan viewport left / right |
 | `+` / `=` / `-` / `zf` | Zoom in / out / fit full range |
+| `]t` / `[t`, `]x` / `[x` | Next/previous decoded event or decode fault |
 | `zm` | Fit marker and cursor with context on both sides |
 | `0` / `$` / `g` | Jump to start / end / timestamp |
 | `w` / `b` | Next / previous edge (selected signal) |
@@ -143,7 +160,7 @@ For your own sigrok recordings, run `python3 -B tests/bench_capture.py capture.s
 make test
 ```
 
-Runs the Rust unit/stress suite (`cargo test --release`), the stdio JSON-RPC harness (`tests/test_daemon_rpc.py`), and headless Neovim UI tests (`tests/run_ui_tests.lua`).
+Runs the Rust suite, the stdio JSON-RPC and protocol harnesses, and headless Neovim UI tests. The protocol tests include SPI modes 0–3 with data intentionally wrong on the non-sampling edge, partial bytes, repeated I2C START, UART stop-bit faults, and UART parity between Verilator FST and Icarus VCD fixtures.
 
 ## License
 

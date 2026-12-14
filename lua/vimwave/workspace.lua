@@ -53,6 +53,7 @@ function M.save(session, path)
   local clk_info = session.clock_id and session.by_id[session.clock_id] or nil
   local payload = {
     version = 1,
+    decoder = session.decoder,
     waveform = session.meta.path,
     signals = signals,
     clock = clk_info and clk_info.full_name or nil,
@@ -121,6 +122,10 @@ function M.load(session, path, ui, silent)
     session.selected_idx = 1
   end
 
+  session.decoder = nil
+  if type(data.decoder) == "table" and vim.islist(data.decoder) and type(data.decoder[1]) == "string" then
+    session.decoder = data.decoder
+  end
   if type(data.clock) == "string" then
     local clk = resolve_by_full_name(session, data.clock, ui)
     session.clock_id = clk and clk.id or nil

@@ -200,6 +200,7 @@ function M.refresh(opts)
   local pending = 0
   local tracks = {}
   local cursor_values = nil
+  local decoded, decode_err
   local meas = nil
   local failed_err = nil
 
@@ -217,7 +218,14 @@ function M.refresh(opts)
       cur.completed_gen = gen
       return
     end
-    render.draw(cur.buf, {
+    if decode_err then
+      cur.decoder = nil
+      vim.notify("[vimwave] " .. decode_err, vim.log.levels.ERROR)
+    end
+    cur.decoded = decoded
+    local layout = render.draw(cur.buf, {
+      decoded = decoded,
+      decoder = cur.decoder,
       meta = cur.meta,
       t_start = t_start,
       t_end = t_end,
@@ -232,9 +240,10 @@ function M.refresh(opts)
       val_width = val_w,
       wave_cols = wave_cols,
     })
+    cur.header_lines = layout.header_lines
     -- Sync Neovim's window cursor row to the selected track so native motions (G, gg, mouse, arrows) stay aligned.
     if vim.api.nvim_win_is_valid(cur.win) and #tracks > 0 then
-      local target_row = 3 + clamp(selected_idx, 1, #tracks)
+      local target_row = cur.header_lines + clamp(selected_idx, 1, #tracks)
       cur.syncing_cursor = true
       pcall(vim.api.nvim_win_set_cursor, cur.win, { target_row, 0 })
       cur.syncing_cursor = false
@@ -258,9 +267,20 @@ function M.refresh(opts)
     pending = pending + 1
   end
 
+  if cur.decoder then pending = pending + 1 end
+
   if pending == 0 then
     commit()
     return
+  end
+
+  if cur.decoder then
+    rpc.request("wave/decode", {
+      args = cur.decoder, t_start = t_start, t_end = t_end, width = wave_cols, time = cursor_t,
+    }, function(err, res)
+      decode_err, decoded = err, res
+      step_done()
+    end)
   end
 
   if #watched > 0 then
@@ -317,6 +337,31 @@ function M.flush(timeout_ms)
     return session ~= cur or (cur.completed_gen or 0) >= target
   end, 2)
   return ok
+end
+
+function M.decode(args)
+  if not session then return vim.notify("[vimwave] open a waveform first") end
+  if args == "" then
+    return vim.notify("[vimwave] decode spi CLK MOSI CS [MISO] [MODE] | i2c SCL SDA | uart RX BAUD | off")
+  end
+  session.decoder = args ~= "off" and vim.split(args, "%s+") or nil
+  session.decoded = nil
+  M.refresh()
+end
+
+function M.transaction(direction)
+  local cur = session
+  if not cur or not M.flush() or session ~= cur or not cur.decoded then return end
+  local e = cur.decoded[direction]
+  if not e then return vim.notify("[vimwave] no matching transaction") end
+  -- Fit a few bytes from a dense overview. Keep the user's zoom at bit scale.
+  local duration = math.max(1, e["end"] - e.start)
+  local span = cur.t_end - cur.t_start
+  if span > 6 * duration and duration > 1 then
+    cur.t_start = math.max(cur.meta.time_min, e.start - duration)
+    cur.t_end = math.min(cur.meta.time_max, cur.t_start + 6 * duration)
+  end
+  M.goto_time(e.start)
 end
 
 function M.goto_time(t)
@@ -858,6 +903,10 @@ local function set_keymaps(buf)
       if t then M.goto_time(t) end
     end)
   end, "Jump to timestamp")
+  map("next_transaction", function() M.transaction("next") end, "Next transaction")
+  map("prev_transaction", function() M.transaction("prev") end, "Previous transaction")
+  map("next_fault", function() M.transaction("next_error") end, "Next decode fault")
+  map("prev_fault", function() M.transaction("prev_error") end, "Previous decode fault")
   map("next_edge", function() M.jump_edge("next", "any") end, "Next edge")
   map("prev_edge", function() M.jump_edge("prev", "any") end, "Prev edge")
   map("next_rising", function() M.jump_edge("next", "rising") end, "Next rising edge")
@@ -902,8 +951,9 @@ local function set_keymaps(buf)
       return
     end
     local changed = false
-    if #session.watched > 0 and pos.line >= 4 and pos.line <= (3 + #session.watched) then
-      session.selected_idx = pos.line - 3
+    local header = session.header_lines or 3
+    if pos.line > header and pos.line <= (header + #session.watched) then
+      session.selected_idx = pos.line - header
       changed = true
     end
     local label_w, val_w = widths(session)
@@ -1004,8 +1054,9 @@ function M.open(path)
           return
         end
         local lnum = vim.api.nvim_win_get_cursor(session.win)[1]
-        if lnum >= 4 and lnum <= (3 + #session.watched) then
-          local idx = lnum - 3
+        local header = session.header_lines or 3
+        if lnum > header and lnum <= (header + #session.watched) then
+          local idx = lnum - header
           if idx ~= session.selected_idx then
             session.selected_idx = idx
             M.refresh()

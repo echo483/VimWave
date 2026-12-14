@@ -9,6 +9,7 @@ local SUBCOMMANDS = {
   "reload",
   "goto",
   "find",
+  "decode",
   "format",
   "pick",
   "search",
@@ -35,7 +36,7 @@ local function dispatch(args)
   local raw = vim.trim(args or "")
   if raw == "" then
     vim.notify(
-      "[vimwave] usage: :Wave <open|close|reload|goto|find|format|pick|search|map|watch|inspect|scope|annotate|save|load|gtkw> [args]",
+      "[vimwave] usage: :Wave <open|close|reload|goto|find|decode|format|pick|search|map|watch|inspect|scope|annotate|save|load|gtkw> [args]",
       vim.log.levels.INFO
     )
     return
@@ -61,6 +62,8 @@ local function dispatch(args)
       return
     end
     vw.goto_time(t)
+  elseif sub == "decode" then
+    require("vimwave.ui").decode(rest)
   elseif sub == "find" then
     vw.find(rest ~= "" and rest or nil, "next")
   elseif sub == "format" then
@@ -126,7 +129,18 @@ local function complete(arg_lead, cmd_line)
   end
 
   local sub = parts[2]
-  if FILE_SUBS[sub] then
+  if sub == "decode" then
+    local opts = { "spi", "i2c", "uart", "off" }
+    if n > 3 or (n == 3 and ends_space) then
+      opts = {}
+      local session = require("vimwave.ui").get_session()
+      for _, sig in pairs(session and session.by_id or {}) do
+        if sig.width == 1 then table.insert(opts, sig.full_name) end
+      end
+      table.sort(opts)
+    end
+    return vim.tbl_filter(function(o) return o:find(arg_lead, 1, true) ~= nil end, opts)
+  elseif FILE_SUBS[sub] then
     return vim.fn.getcompletion(arg_lead, "file")
   elseif sub == "annotate" then
     local opts = { "on", "off", "toggle", "clear" }
