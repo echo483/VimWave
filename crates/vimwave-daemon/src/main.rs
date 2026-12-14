@@ -187,6 +187,10 @@ fn handle_request(
                 .and_then(|p| engine.search_signals(p))
                 .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
         }
+        "wave/decode" => serde_json::from_value::<engine::decode::Request>(params)
+            .map_err(|e| format!("invalid params: {e}"))
+            .and_then(|p| engine.decode(p))
+            .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
         "wave/query_window" => serde_json::from_value::<QueryWindowParams>(params)
             .map_err(|e| format!("invalid params: {e}"))
             .and_then(|p| engine.query_window(p))

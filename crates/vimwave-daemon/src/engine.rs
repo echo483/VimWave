@@ -1,3 +1,5 @@
+pub mod decode;
+
 use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,7 @@ struct Waveform {
     source: SignalSource,
     times: Vec<u64>,
     cache: HashMap<SignalRef, Signal>,
+    decoded: Option<decode::Index>,
     rate: Option<u64>,
 }
 
@@ -50,6 +53,7 @@ impl Waveform {
             times,
             rate,
             cache: HashMap::new(),
+            decoded: None,
         })
     }
 

@@ -1,5 +1,9 @@
 # vimwave — System Architecture & Engineering Spec
 
+## Protocol overlay contract
+
+`wave/decode` takes `args` (the tokenized `:Wave decode` arguments), `t_start`, `t_end`, `width`, and `time`. One per-waveform index holds byte intervals in ticks. Changing arguments replaces it; successful open/reload invalidates it. Decode the original settled events, never display buckets. Preserve unknowns and incomplete frames. Window results include overlapping events, previous/next starts and the byte under the cursor. Coalesce dense spans before crossing stdio. Keep signal rows stable. Verify against known wire bytes, sigrok, and simulated RTL vs synthesized pins, not a second rendering of the same decoder.
+
 ## Digital acquisitions
 
 The Rust importer streams sigrok v2 logic chunks in numeric order. A sample index is a tick, not a rounded period in ns. Keep the initial state, changes on enabled channels, and last sample in wellen; return `sample_rate_hz` on open/reload. The editor uses indices for all RPCs and physical time for readouts. RTL and acquisitions share the same signal cache, LOD, search, and measurements. Validate against raw ZIP samples, including idle tails, cross-chunk pulses and non-integral ns periods, then exercise marker zoom in headless Neovim.

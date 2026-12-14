@@ -13,8 +13,9 @@ fixtures:
 test-rust:
 	cargo test --release -- --nocapture
 
-test-rpc: build
+test-rpc: build fixtures
 	python3 tests/test_daemon_rpc.py
+	python3 -B tests/test_decode.py
 
 test-ui: build fixtures
 	nvim --headless --clean -u NONE --cmd "set rtp+=$(CURDIR)" -l tests/run_ui_tests.lua
