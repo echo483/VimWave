@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "release", "vimwave-daemon")
@@ -17,6 +19,36 @@ def send_and_recv(proc, raw_line: str) -> dict:
     out = proc.stdout.readline()
     assert out, "daemon closed stdout unexpectedly"
     return json.loads(out)
+
+
+def check_sigrok(proc):
+    def call(method, **params):
+        req = dict(jsonrpc="2.0", id=22, method="wave/" + method, params=params)
+        return send_and_recv(proc, json.dumps(req))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "logic.sr")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("version", "2")
+            z.writestr("metadata", "[device 1]\ncapturefile=logic-1\nsamplerate=24 MHz\n"
+                       "total probes=16\nunitsize=2\nprobe1=SCK\nprobe10=CS\n")
+            # Reverse directory order; one-sample pulse across a chunk boundary.
+            for i in range(12, 0, -1):
+                word = (512 if i == 10 else 0) | (i & 1) * 2
+                z.writestr(f"logic-1-{i}", word.to_bytes(2, "little"))
+        meta = call("open", path=path)["result"]
+        assert (meta["sample_rate_hz"], meta["time_max"], meta["num_steps"]) == (24000000, 11, 4)
+        signals = call("hierarchy")["result"]["signals"]
+        assert [s["name"] for s in signals] == ["SCK", "CS"]
+        cs = signals[1]["id"]
+        assert call("edge", signal_id=cs, time=0, direction="next")["result"]["time"] == 9
+        window = call("query_window", signal_ids=[cs], t_start=0, t_end=11, width=1)
+        assert window["result"]["tracks"][0]["cells"][0]["transitions"] == 2
+        assert call("measure", t_a=9, t_b=10)["result"]["delta_str"] == "41.67 ns"
+        with zipfile.ZipFile(path, "a") as z:
+            z.writestr("logic-1-14", bytes(2))
+        assert "missing" in call("reload")["error"]["message"]
+        assert call("value_at", signal_ids=[cs], time=9)["result"]["values"][0]["bin"] == "1"
 
 
 def main():
@@ -232,7 +264,8 @@ def main():
         r = send_and_recv(proc, json.dumps({"jsonrpc": "2.0", "id": 21, "method": "ping", "params": {}}))
         assert r["result"]["status"] == "ok", r
 
-        print("PASS: all 21 stdio JSON-RPC robustness checks passed")
+        check_sigrok(proc)
+        print("PASS: stdio JSON-RPC robustness and sigrok import")
     finally:
         proc.stdin.close()
         proc.wait(timeout=5)

@@ -62,6 +62,8 @@ pub struct OpenParams {
 pub struct OpenResult {
     pub path: String,
     pub timescale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u64>,
     pub time_min: u64,
     pub time_max: u64,
     pub num_steps: usize,

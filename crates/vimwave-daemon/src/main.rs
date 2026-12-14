@@ -3,6 +3,7 @@ mod engine;
 mod find;
 mod protocol;
 mod search;
+mod sigrok;
 mod translator;
 
 use std::io::{self, BufRead, Write};

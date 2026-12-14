@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use wellen::{
-    Hierarchy, LoadOptions, ScopeRef, SignalRef, SignalValueRef, TimeTableIdx, Timescale,
-    TimescaleUnit, simple::Waveform,
+    Hierarchy, LoadOptions, ScopeRef, Signal, SignalRef, SignalSource, SignalValueRef,
+    TimeTableIdx, Timescale, TimescaleUnit, viewers,
 };
 
 use crate::find::{BoundClause, build_format_map, find_time, parse_expr, resolve_signal};
@@ -21,6 +21,43 @@ use crate::translator::{MappingTranslator, TranslatorRegistry, format_hex};
 const MAX_WINDOW_WIDTH: usize = 4096;
 const MAX_SIGNALS_PER_QUERY: usize = 512;
 
+// Both sources expose the same lazy wellen storage. No intermediate VCD.
+struct Waveform {
+    hierarchy: Hierarchy,
+    source: SignalSource,
+    times: Vec<u64>,
+    cache: HashMap<SignalRef, Signal>,
+    rate: Option<u64>,
+}
+
+impl Waveform {
+    fn read(path: &str, opts: &LoadOptions) -> Result<Self, String> {
+        let (hierarchy, source, times, rate) = if Path::new(path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sr"))
+        {
+            let (h, src, times, rate) =
+                crate::sigrok::read(path).map_err(|e| format!("sigrok: {e}"))?;
+            (h, src, times, Some(rate))
+        } else {
+            let h = viewers::read_header_from_file(path, opts).map_err(|e| e.to_string())?;
+            let body = viewers::read_body(h.body, &h.hierarchy, None).map_err(|e| e.to_string())?;
+            (h.hierarchy, body.source, body.time_table, None)
+        };
+        Ok(Self {
+            hierarchy,
+            source,
+            times,
+            rate,
+            cache: HashMap::new(),
+        })
+    }
+
+    fn get_signal(&self, id: SignalRef) -> Option<&Signal> {
+        self.cache.get(&id)
+    }
+}
+
 pub struct WaveformEngine {
     path: Option<PathBuf>,
     waveform: Option<Waveform>,
@@ -31,7 +68,6 @@ pub struct WaveformEngine {
     scope_to_signals: HashMap<String, Vec<usize>>,
     id_to_ref: HashMap<u32, SignalRef>,
     id_to_info: HashMap<u32, SignalInfo>,
-    loaded: HashSet<SignalRef>,
     translators: TranslatorRegistry,
 }
 
@@ -50,7 +86,6 @@ impl WaveformEngine {
             scope_to_signals: HashMap::new(),
             id_to_ref: HashMap::new(),
             id_to_info: HashMap::new(),
-            loaded: HashSet::new(),
             translators,
         }
     }
@@ -97,7 +132,7 @@ impl WaveformEngine {
             remove_scopes_with_empty_name: false,
         };
         let wf = match panic::catch_unwind(AssertUnwindSafe(|| {
-            wellen::simple::read_with_options(path, &opts)
+            Waveform::read(path, &opts)
         })) {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => return Err(format!("failed to open waveform '{path}': {e}")),
@@ -113,12 +148,14 @@ impl WaveformEngine {
             self.translators.load_dir(&parent.join(".vimwave/mappings"));
         }
 
-        let ts_opt = wf.hierarchy().timescale();
-        let timescale = ts_opt
-            .map(format_timescale)
+        let sample_rate_hz = wf.rate;
+        let ts_opt = wf.hierarchy.timescale();
+        let timescale = sample_rate_hz
+            .map(|hz| format!("samples @ {hz} Hz"))
+            .or_else(|| ts_opt.map(format_timescale))
             .unwrap_or_else(|| "unknown".to_string());
 
-        let tt = wf.time_table();
+        let tt = wf.times.as_slice();
         let time_min = tt.first().copied().unwrap_or(0);
         let time_max = tt.last().copied().unwrap_or(0);
         let num_steps = tt.len();
@@ -131,7 +168,7 @@ impl WaveformEngine {
         let mut id_to_info = HashMap::new();
 
         collect_hierarchy(
-            wf.hierarchy(),
+            &wf.hierarchy,
             &mut signals,
             &mut scopes,
             &mut scope_children,
@@ -150,11 +187,11 @@ impl WaveformEngine {
         self.scope_to_signals = scope_to_signals;
         self.id_to_ref = id_to_ref;
         self.id_to_info = id_to_info;
-        self.loaded.clear();
 
         Ok(OpenResult {
             path: path.to_string(),
             timescale,
+            sample_rate_hz,
             time_min,
             time_max,
             num_steps,
@@ -249,15 +286,14 @@ impl WaveformEngine {
                 .id_to_ref
                 .get(id)
                 .ok_or_else(|| format!("unknown signal id {id}"))?;
-            if !self.loaded.contains(&sref) {
+            if !wf.cache.contains_key(&sref) {
                 to_load.push(sref);
             }
         }
 
         if !to_load.is_empty() {
-            wf.load_signals(&to_load);
-            for sref in to_load {
-                self.loaded.insert(sref);
+            for sig in wf.source.load_signals(&to_load, &wf.hierarchy, false) {
+                wf.cache.insert(sig.signal_ref(), sig);
             }
         }
         Ok(())
@@ -282,20 +318,16 @@ impl WaveformEngine {
             .waveform
             .as_ref()
             .ok_or_else(|| "no waveform open".to_string())?;
-        let tt = wf.time_table();
+        let tt = wf.times.as_slice();
 
         let mut tracks = Vec::with_capacity(params.signal_ids.len());
         let span = u128::from(t_end.saturating_sub(t_start));
         let w128 = width as u128;
 
-        let mut col_bounds: Vec<(TimeTableIdx, TimeTableIdx)> = Vec::with_capacity(width);
-        for col in 0..width {
-            let off_start = ((col as u128) * span) / w128;
-            let off_end = (((col + 1) as u128) * span) / w128;
-            let c_start = t_start.saturating_add(off_start as u64);
-            let c_end = t_start.saturating_add(off_end as u64).max(c_start);
-            col_bounds.push((time_to_idx(tt, c_start), time_to_idx(tt, c_end)));
-        }
+        // Each column covers (left, right]. Adjacent columns share one boundary.
+        let bounds: Vec<_> = (0..=width)
+            .map(|col| time_to_idx(tt, t_start + (col as u128 * span / w128) as u64))
+            .collect();
 
         for id in params.signal_ids {
             let sref = *self
@@ -318,39 +350,28 @@ impl WaveformEngine {
             let time_indices = sig.time_indices();
             let data = sig.data();
             let mut cells = Vec::with_capacity(width);
-            let mut search_base = 0usize;
-
-            for &(idx_start, idx_end) in &col_bounds {
-                // Monotonic shrinking-slice binary search over sorted time_indices
-                let lo = search_base
-                    + time_indices[search_base..].partition_point(|&ti| ti <= idx_start);
-                let hi = lo + time_indices[lo..].partition_point(|&ti| ti <= idx_end);
-                search_base = hi;
-
-                // Settled (final delta-cycle) values at idx_start and idx_end in O(1)
-                let start_val = if lo > 0 {
-                    fmt_val(&data.get_value_at(lo - 1))
-                } else {
-                    "x".to_string()
-                };
-                let end_val = if hi > 0 {
-                    fmt_val(&data.get_value_at(hi - 1))
-                } else {
-                    "x".to_string()
-                };
-
-                let transitions = if idx_end > idx_start {
-                    hi.saturating_sub(lo).min(u32::MAX as usize) as u32
-                } else {
-                    0
-                };
-
-                let translated = self.translators.translate(fmt, &end_val, info.width);
-
+            let mut lo = time_indices.partition_point(|&ti| ti <= bounds[0]);
+            let mut value = if lo == 0 {
+                "x".to_string()
+            } else {
+                fmt_val(&data.get_value_at(lo - 1))
+            };
+            let mut translated = self.translators.translate(fmt, &value, info.width);
+            for &right in &bounds[1..] {
+                // Idle probes and slow buses keep their previous translation.
+                let start_val = value.clone();
+                let mut transitions = 0;
+                if time_indices.get(lo).is_some_and(|&ti| ti <= right) {
+                    let count = time_indices[lo..].partition_point(|&ti| ti <= right);
+                    lo += count;
+                    transitions = count.min(u32::MAX as usize) as u32;
+                    value = fmt_val(&data.get_value_at(lo - 1));
+                    translated = self.translators.translate(fmt, &value, info.width);
+                }
                 cells.push(WindowCell {
                     start_val,
-                    end_val,
-                    display: translated.text,
+                    end_val: value.clone(),
+                    display: translated.text.clone(),
                     kind: translated.kind,
                     transitions,
                 });
@@ -382,7 +403,7 @@ impl WaveformEngine {
             .waveform
             .as_ref()
             .ok_or_else(|| "no waveform open".to_string())?;
-        let tt = wf.time_table();
+        let tt = wf.times.as_slice();
         let idx = time_to_idx(tt, params.time);
 
         let mut values = Vec::with_capacity(params.signal_ids.len());
@@ -454,7 +475,7 @@ impl WaveformEngine {
             .waveform
             .as_ref()
             .ok_or_else(|| "no waveform open".to_string())?;
-        let tt = wf.time_table();
+        let tt = wf.times.as_slice();
         let sref = *self
             .id_to_ref
             .get(&params.signal_id)
@@ -552,7 +573,8 @@ impl WaveformEngine {
         let t_hi = params.t_a.max(params.t_b);
         let delta_t = t_hi - t_lo;
 
-        let (delta_str, freq_str) = format_delta(delta_t, self.timescale);
+        let rate = self.waveform.as_ref().and_then(|wf| wf.rate);
+        let (delta_str, freq_str) = format_delta(delta_t, self.timescale, rate);
 
         let clock_cycles = if let Some(clk_id) = params.clock_id {
             self.ensure_loaded(&[clk_id])?;
@@ -560,7 +582,7 @@ impl WaveformEngine {
                 .waveform
                 .as_ref()
                 .ok_or_else(|| "no waveform open".to_string())?;
-            let tt = wf.time_table();
+            let tt = wf.times.as_slice();
             let sref = *self
                 .id_to_ref
                 .get(&clk_id)
@@ -622,7 +644,7 @@ impl WaveformEngine {
 
         self.ensure_loaded(&ids)?;
         let wf = self.waveform.as_ref().unwrap();
-        let tt = wf.time_table();
+        let tt = wf.times.as_slice();
 
         let mut bound: Vec<BoundClause<'_>> = Vec::with_capacity(parsed.len());
         for (i, clause) in parsed.iter().enumerate() {
@@ -695,11 +717,18 @@ fn tick_secs(ts: Timescale) -> Option<f64> {
     Some(base * (ts.factor as f64))
 }
 
-fn format_delta(delta_t: u64, ts: Option<Timescale>) -> (String, Option<String>) {
-    let Some(secs_per_tick) = ts.and_then(tick_secs) else {
+fn format_delta(
+    delta_t: u64,
+    ts: Option<Timescale>,
+    rate: Option<u64>,
+) -> (String, Option<String>) {
+    let secs = if let Some(hz) = rate {
+        delta_t as f64 / hz as f64
+    } else if let Some(period) = ts.and_then(tick_secs) {
+        delta_t as f64 * period
+    } else {
         return (format!("{delta_t} ticks"), None);
     };
-    let secs = (delta_t as f64) * secs_per_tick;
     let delta_str = if delta_t == 0 {
         "0".to_string()
     } else if secs < 1e-12 {

@@ -1,5 +1,9 @@
 # vimwave — System Architecture & Engineering Spec
 
+## Digital acquisitions
+
+The Rust importer streams sigrok v2 logic chunks in numeric order. A sample index is a tick, not a rounded period in ns. Keep the initial state, changes on enabled channels, and last sample in wellen; return `sample_rate_hz` on open/reload. The editor uses indices for all RPCs and physical time for readouts. RTL and acquisitions share the same signal cache, LOD, search, and measurements. Validate against raw ZIP samples, including idle tails, cross-chunk pulses and non-integral ns periods, then exercise marker zoom in headless Neovim.
+
 ## 1. Grounded Ecosystem Audit (ASIC & Quant FPGA Workflows)
 
 `vimwave` is anchored to the real tools FPGA and ASIC engineers run daily:
